@@ -292,6 +292,8 @@ set(APP_SRC
 	${YMGUI_REPO}/project_Demo/phone_shell/phone_quick_builtin.c
 	${YMGUI_REPO}/project_Demo/phone_shell/phone_ime.c
 	src/main.c
+	# 认证 RNG 源：STM32H743 硬件 RNG 经 USART1(COM9) 对外提供真随机
+	src/rng_service.c
 	src/stm32h7xx_it.c
 	${TP}/CMSIS/Device/ST/STM32H7xx/Source/Templates/system_stm32h7xx.c
 )
@@ -398,6 +400,12 @@ set(HAL_SRC
 	${TP}/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_pwr_ex.c
 	${TP}/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_sram.c
 	${TP}/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_uart.c
+	# USART1 RX 中断（2026-11-01）：向量表 IRQ37 开槽给 USART1_IRQHandler 后，
+	# HAL_UART_IRQHandler 被真正链入，它引用 3 个 __weak 的 HAL_UARTEx_* 回调，
+	# 这些弱定义在 uart_ex.c 里 —— 不编进来就是 undefined reference。
+	${TP}/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_uart_ex.c
+	# 硬件 RNG（认证随机源）：HAL_RNG_MODULE_ENABLED 已开，但源文件此前未编入 → 必须补上
+	${TP}/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_rng.c
 	# SPI1 主（2026-10-10）：SPI ↔ ESP32 链路自检用。hal_conf.h 里 HAL_SPI_MODULE_ENABLED
 	# 早就开着（:81），但源文件此前没编进来 —— 只用到轮询收发，不需要 DMA/中断配套。
 	${TP}/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_spi.c

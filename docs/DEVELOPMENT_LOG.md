@@ -4564,3 +4564,37 @@ App 侧的 `REC_UI_RETRY` 从 3 提到 **20**（≈340 ms > 250 ms 冷却）。
 * 回归：`build/_reg18c.txt`（含回归的脚本）、`build/_reg18c2.txt`（撤回后全 PASS）。
 * 新增诊断量：`g_es_relax_n` / `g_es_relax_bus` / `g_es_bc_after_probe` / `g_es_force_bc(_n)` /
   `g_rec_adc_retry` / `g_rec_es_rc`；新增钩子 `g_es_force_bc`。
+
+---
+
+## 2026-11-01 · H743 硬件 RNG（A 阶段）端到端验收通过
+
+### 1. 目标
+STM32H743VIT6 内置真随机源 RNG 外设经 USART1(PA9/PA10↔CH340) 提供
+`$?PING`→`$!PONG`、`$?RND,<n>`→`$!RND,<n>*<XOR>\r\n + n 字节裸随机`。
+
+### 2. 固件
+- `src/rng_service.c/.h`：RNG 时钟选 HSI48（`__HAL_RCC_RNG_CONFIG(RCC_RNGCLKSOURCE_HSI48)`）、
+  逐 32-bit 读 DR 校验 DRDY/SECS/CECS，错误走"关-延-开"恢复；诊断量 `g_rng_bytes/g_rng_err`。
+- `src/main.c`：`rng_service_init()` 于 `usart_init()` 后；主循环 `rng_service_poll()`。
+- **关键修复（向量表）**：`src/startup_gcc.s` IRQ37 原先落 `Default_Handler`（一收字节就死循环冻结内核），
+  已开槽指向 `USART1_IRQHandler`；同时 CMakeLists 补编 `stm32h7xx_hal_uart_ex.c`（3 个弱回调）。
+- 烧录：FireDAP(SWD) `probe-rs download --verify`（225s，1.69MB）。
+
+### 3. 排坑纪要（详见 docs/RNG_UART_POLARITY_LESSONS.md）
+- **极性实测**：`dtr=True`=BOOT0 低=运行态（与原理图反推相反）；`rts=True`=NRST 低=复位。
+  早期工具用 `dtr=False` 探测 → 芯片停在 bootloader → PING 永远无响应。
+- **read_until 陷阱**：`read_until(b"\r\n", 2.0)` 第二参是 size 不是超时 → 只读 2 字节。
+- **probe-rs download 不自动运行**：烧录后需 CH340 舞步复位放行（或 gdb continue）。
+
+### 4. 验收（1,000,000 字节，端到端）
+| 检验 | 结果 | 判定 |
+| --- | --- | --- |
+| 单比特频数 | 1 比例 0.50001，z=0.051 | PASS (|z|<3.3) |
+| 字节分布卡方 | χ²=268.93，df=255 | PASS (<310.5) |
+| 相邻串行相关 | r=-0.00018 | PASS (|r|<0.01) |
+| **总判定** | | **PASS** |
+
+### 5. 产物
+- bin 1 693 428 B（80.75%）；`h743_rng.py`（PING 识别 + 拉取）、`rng_health.py`（统计验收）。
+- 工具正确路径：开串口→`dtr=True,rts=False`→等 ~25s（QSPI 字库启动）→`read_until(b"\r\n")`。

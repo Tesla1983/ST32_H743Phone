@@ -59,12 +59,21 @@ __Vectors:
      *   的门控（见 src/touch_port.c）。EXTI15_10_IRQn = 40。强定义在 src/touch_port.c，弱别名兜底。
      * 2026-10-13（第七次）为 DMA1_Stream4 开槽：I2S2 TX 改走 DMA（半/全传中断补数），
      *   DMA1_Stream4_IRQn = 15。强定义在 src/audio_out.c，弱别名兜底。
-     * 拆成 15 + 1 + 24 + 1 + 8 + 1 + 2 + 1 + 1 + 1 + 16 + 1 + 49 + 1 + 28 = 150，顺序不能错：位置由 CMSIS 的 IRQn 决定。 */
+     * 拆成 15 + 1 + 21 + 1 + 2 + 1 + 8 + 1 + 2 + 1 + 1 + 1 + 16 + 1 + 49 + 1 + 28 = 150，顺序不能错：位置由 CMSIS 的 IRQn 决定。
+     * 2026-11-01（第八次）为 USART1 开槽：RNG 命令接收需要 RX 中断（见 rng_service.c）。
+     *   USART1_IRQn = 37，原先落在 IRQ16..IRQ39 的 Default_Handler 里，一收到字节就死循环冻结内核。
+     *   现拆 IRQ16..IRQ36(21) + IRQ37(USART1) + IRQ38..IRQ39(2)。 */
     .rept  15                           /* IRQ0..IRQ14 */
     .word  Default_Handler
     .endr
     .word  DMA1_Stream4_IRQHandler      /* IRQ15 = DMA1_Stream4（I2S2 TX DMA，强定义在 src/audio_out.c） */
-    .rept  24                           /* IRQ16..IRQ39 */
+    .rept  21                           /* IRQ16..IRQ36 */
+    .word  Default_Handler
+    .endr
+    .word  USART1_IRQHandler            /* IRQ37 = USART1（RNG 命令 $?PING/$?RND 的接收中断，
+                                         *   强定义在 third_party/SYSTEM/usart/usart.c 的 USART_UX_IRQHandler；
+                                         *   不在此开槽会落 Default_Handler 死循环，导致一收到字节就冻结内核） */
+    .rept  2                            /* IRQ38..IRQ39 */
     .word  Default_Handler
     .endr
     .word  EXTI15_10_IRQHandler         /* IRQ40 = EXTI15_10（触摸 INT=PB13，强定义在 src/touch_port.c） */

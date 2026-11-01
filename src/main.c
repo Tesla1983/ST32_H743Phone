@@ -38,6 +38,7 @@
 #include "phone_font.h"
 
 #include "ymgui_port.h"
+#include "rng_service.h"   /* STM32H743 硬件 RNG 经 USART1(COM9) 提供认证随机源 */
 #include "touch_port.h"
 
 /* 32 位"可能别名"类型 gy_u32_alias_t：用来往 GYpx(uint16) 缓冲里做 32 位双像素写，
@@ -697,6 +698,7 @@ int main(void)
      * 所以这里留一个可 SWD 直读的标记，避免"慢"被误当成"代码有问题"。 */
     delay_init(400);
     usart_init(115200);
+    rng_service_init();    /* 认证 RNG 源就绪（USART1 命令 $?RND,<n> / $?PING） */
     led_init();
 
     /* MPU 必须在任何 FMC 访问之前；FMC 区保持强序（计划书红线 1） */
@@ -973,6 +975,10 @@ int main(void)
          * 不碰 QSPI、不碰屏幕，放哪都行；挨着放只是为了让顺序一眼看清。 */
         uptime_ms += ms;
         uart_link_poll(uptime_ms);
+
+        /* 认证 RNG 源：轮询 USART1 命令（$?RND,<n> / $?PING），回送真随机。
+         * 不碰 vendor usart.c / printf 通道；命令分发只在收到完整行时触发。 */
+        rng_service_poll();
 
         /* SPI 业务链路：每 ~5 ms 一次 64 字节全双工事务（内部节流）。
          * 主发命令、从回数据，下行字节喂给 uart_link_feed 走同一套解析。
