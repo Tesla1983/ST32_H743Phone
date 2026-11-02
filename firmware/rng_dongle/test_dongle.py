@@ -162,7 +162,7 @@ def main() -> int:
     check("累计字节数覆盖本次取样", total >= a.bytes, f"total={total}")
     check("SECS/CECS 恢复次数为 0", errs == 0, f"errs={errs}")
     check("开机自检位 = 1（源不卡死）", boot == 1, f"boot={boot}")
-    print(f"   样本已写 {a.out}，下一步：py -3.12 rng_tests.py {a.out}")
+    print(f"   样本已写 {a.out}，下一步：用 rng_tests.py 检验该样本")
 
     s.close()
     print("\n" + ("全部通过" if fails == 0 else f"失败 {fails} 项"))

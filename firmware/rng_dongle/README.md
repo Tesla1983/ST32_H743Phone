@@ -1,5 +1,9 @@
 # rng_dongle —— STM32H743 RNG 最小固件
 
+> 老虎机仓库（E:/game/stm32h743_slot_machine）另有一份**发布副本**：
+> 只含 dongle 专属文件 + 预编译镜像，通过 -DYMGUI_ROOT 指回本仓库构建。
+> 改本目录的 dongle 文件后，记得同步过去（校验命令见那份 README）。
+
 只做一件事：**上电即在 USART1(COM9) 上应答 `$?PING` / `$?RND,<n>`**，供老虎机项目
 （`E:/game/stm32h743_slot_machine`）当随机源。
 
