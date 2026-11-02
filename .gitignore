@@ -70,3 +70,10 @@ stm32_flash.log
 # .workbuddy/ = 本工程的工作区数据（记忆、任务板、日志）。属本地状态，
 # 不入库；但它是**项目数据不是缓存**，任何时候都不要删。
 .workbuddy/
+
+# RNG 最小固件的构建目录（与 build/ 同类）
+build-dongle/
+
+# 回刷用的整机固件镜像：体积大且是二进制，不入库；
+# 校验和入库（firmware/backup/SHA256SUMS.txt），镜像本体留在本机。
+firmware/backup/*.bin
