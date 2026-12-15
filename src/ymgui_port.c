@@ -857,3 +857,33 @@ void bl_pwm_tick(void)
     g_bl_tim_psc   = TIM3->PSC;
 }
 
+/* ===========================================================================
+ * 抓屏降采样用整帧暂存（2026-12-15，见 phone_shell_board.h）
+ *   · 复用本文件已有的 300KB 整帧缓冲 s_frame（_frame_buf，AXI 常驻）——不新增 RAM；
+ *   · suppress_mirror 时暂时把 g_frame_mirror 关掉：否则 lcd_flush_cb 在本拍随后
+ *     会把（软件调暗后的）同一 band 写进 s_frame，覆盖抓屏要的"未调暗"整帧；
+ *   · Done 里原样恢复（只恢复一次；嵌套调用不丢状态）。
+ * =========================================================================== */
+static unsigned      s_cap_mirror_saved;
+static unsigned char s_cap_mirror_valid;
+
+GYpx* BoardScreen_FrameScratch(int suppress_mirror)
+{
+    if (suppress_mirror != 0 && s_cap_mirror_valid == 0)
+    {
+        s_cap_mirror_saved = (unsigned)g_frame_mirror;
+        s_cap_mirror_valid = 1;
+        g_frame_mirror = 0u;
+    }
+    return s_frame;
+}
+
+void BoardScreen_FrameScratchDone(void)
+{
+    if (s_cap_mirror_valid != 0)
+    {
+        g_frame_mirror = s_cap_mirror_saved;
+        s_cap_mirror_valid = 0;
+    }
+}
+

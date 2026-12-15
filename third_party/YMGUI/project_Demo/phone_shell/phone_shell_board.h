@@ -75,6 +75,16 @@ int         BoardGallery_Info(int slot, unsigned int *off, unsigned int *len,
                               unsigned int *w, unsigned int *h);
 const void *BoardGallery_Pixels(int slot);                  /* NULL = 该槽位无图 */
 
+/* ---- 抓屏降采样用整帧暂存（2026-12-15）----
+ * 预览截屏要"块平均"降采样（2×2 / 4×4 块求均值），而 flush 是按 band 逐条回调的，
+ * 一个平均块可能跨 band ⇒ 只能先攒整帧再降。板级给出 320×480 的整帧缓冲
+ * （AXI 常驻的 _frame_buf，不占 heap），实现见 src/ymgui_port.c。
+ * suppress_mirror=1：期间暂时关掉 g_frame_mirror，避免"整帧镜像"那条路在同一拍
+ *   把（可能被软件调暗的）band 写进同一缓冲、覆盖这里的未调暗数据；Done 原样恢复。
+ * 返回 NULL = 板级没提供（调用方回退逐 band 最近邻老路径）。 */
+GYpx* BoardScreen_FrameScratch(int suppress_mirror);
+void  BoardScreen_FrameScratchDone(void);
+
 /* 删除第 slot 张（2026-10-11）。
  * 返回：0 = 成功；1 = 图库忙（导入中，拒绝）；2 = 槽位非法；3 = flash 写失败。
  * next_valid：成功时写入"下一张该显示的槽位"，图库删空了则写 -1（可传 NULL）。

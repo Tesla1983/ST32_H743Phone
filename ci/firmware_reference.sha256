@@ -2360,9 +2360,29 @@
 # 2009790d1d2d57bbfcd77769c5ddc2c5dca95a5fc8aa4bcf8bc2e6540577d27a  ymgui-h743.bin
 # c4fdf9fbe557b1360e58944bea09d496480675219002f7a87e87da3c54d79d98  ymgui-h743.elf
 #
+# ---------------------------------------------------------------- 新基准（2026-12-15 截屏预览：1/2 档 + 块平均降采样）
+# 属 a 类（功能改动）：修"截屏预览发虚"（旧：1/4 最近邻点取 + 放大到 160×240）。
+#   · phone_shade.c：全尺寸 300KB 失败后新增 1/2 档 160×240（76.8KB）优先于 1/4；
+#     capture_image 宽高按 W>>shift / H>>shift 取（不再写死 PHONE_BACKDROP_W/H）；
+#   · PhoneHost_Capture / phone_flush：降采样改块平均（2×2 / 4×4 通道均值、四舍五入）。
+#     band 可能跨块 ⇒ 抓屏时整帧先写板级 300KB 整帧缓冲（_frame_buf，不新增 RAM），
+#     Refresh 完统一降采样；期间暂关 g_frame_mirror 防同拍覆盖、Done 恢复；
+#     板级无整帧暂存时退回旧逐 band 最近邻路径。
+#   · src/ymgui_port.c：新增 BoardScreen_FrameScratch(1)/Done（phone_shell_board.h 声明）。
+#   · phone_ui.h 注释更新（1/2 优先、块平均）。
+# 【验收】板上实测：shift_used=1；captured(160×240) vs 桌面 2×2 块平均 =
+#   38400/38400 = 100%（SAD 0），旧最近邻模型仅 52.04%；预览区 vs captured = 100%（1:1 无放大）；
+#   heap1 peak 152,616/208,896（余 56 KB）；收起后桌面与基线逐字节同（89cab7d6…）；
+#   复位后 boot/fault 均正常。
+# 【尺寸】text 1,690,052 → 1,690,556（+504 B）；data 4,488 不变；bss 773,556 → 773,564（+8）；
+#         FLASH 1,695,052 B（80.83%）。
+# 上一基准（2026-12-15 Image FIT/FILL 双线性）：
+# 5e526f5dddba15b6f6ae66b2ddad8031587fa49da1d97ecba909f8ce926b898b  ymgui-h743.bin
+# 68d57b1dc9a55d02704a46676e968f22b24cf1f6298b71525319003495521ae6  ymgui-h743.elf
+#
 # ================================================================ 当前激活基线（唯一参与 CI 可复现性比对）
 # ⚠ 更新基线规则：新增基线时，请把**上方所有旧哈希行注释掉**（不要留为激活行），本文件只应
 #   有下面这 2 行处于激活态（非注释）。脚本 ci/check_firmware_hash.py 会比对文件里全部非注释
 #   行，残留的激活旧哈希会导致闸门误报失败。历史基线保留在上方注释块内即可。
-5e526f5dddba15b6f6ae66b2ddad8031587fa49da1d97ecba909f8ce926b898b  ymgui-h743.bin
-68d57b1dc9a55d02704a46676e968f22b24cf1f6298b71525319003495521ae6  ymgui-h743.elf
+ee9dd79171db007f255b9790a88943f8c013385dcb7b6f5eacf5c536ca45626d  ymgui-h743.bin
+0f4b3ca0e36913c30858b9de1c82b7b2cd415ddd8799959d9620fb8de528b7f1  ymgui-h743.elf

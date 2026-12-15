@@ -36,7 +36,7 @@ static int clearing;
 static GYOBJ page_label, page_prev, page_next;
 static int last_active[PHONE_QUICK_CAPACITY];
 static GYpx* captured;
-static int capture_shift_used;   /* captured 是按哪一档倍数申请的：0=原尺寸，2=1/4 */
+static int capture_shift_used;   /* captured 是按哪一档倍数申请的：0=原尺寸，1=1/2，2=1/4 */
 static GYimg capture_image;
 static void transparent_draw(GYOBJ obj, GYSURFACE s, const GYrect* a)
 {
@@ -137,12 +137,18 @@ static void preview_close(GYOBJ obj)
 void PhoneShade_Capture(void)
 {
 	PhoneShade_Close(0);
-	/* 先试全尺寸；小 RAM 目标申请不到时退到 1/4 降采样（见 phone_ui.h 的说明）。
-	 * 两条路的比例必须告诉抓屏侧，否则步长不一致会写出错位的图。 */
+	/* 先试全尺寸；申请不到退到 1/2（160×240 = 76.8KB，预览 1:1 不再放大发虚），
+	 * 再不行才退到 1/4（见 phone_ui.h 的说明）。比例必须告诉抓屏侧，
+	 * 否则步长不一致会写出错位的图。 */
 	int shift = 0;
 	if (!captured)
 	{
 		captured = GY_malloc1(W * H * sizeof(GYpx));
+		if (!captured)
+		{
+			shift = 1;
+			captured = GY_malloc1((W >> 1) * (H >> 1) * sizeof(GYpx));
+		}
 		if (!captured)
 		{
 			shift = PHONE_BACKDROP_SHIFT;
@@ -163,8 +169,8 @@ void PhoneShade_Capture(void)
 	PhoneHost_Capture(captured);
 	PhoneHost_SetCaptureShift(0);   /* 立刻复位：别人的抓屏是全尺寸契约 */
 	capture_image = (GYimg){.data = captured,
-							.w = (shift == 0) ? W : PHONE_BACKDROP_W,
-							.h = (shift == 0) ? H : PHONE_BACKDROP_H};
+							.w = (GYcoord)(W >> shift),
+							.h = (GYcoord)(H >> shift)};
 	YMGUI_Image_SetSrc(preview_image, &capture_image);
 	PhoneShade_Open();
 	YMGUI_Obj_SetHidden(preview, 0);

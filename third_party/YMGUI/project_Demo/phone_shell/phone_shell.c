@@ -93,7 +93,8 @@ static int   status_icon_n;
 static GYOBJ home_clock_h, home_clock_c, home_clock_m;
 /* dim_buffer 的定义挪到 dim_buffer_ensure() 旁边（那里有它为什么按需分配的长注释） */
 static GYpx* capture_target;
-static int capture_shift;   /* 抓屏降采样倍数：0=原尺寸(320×480)，2=1/4(80×120) */
+static int capture_shift;   /* 抓屏降采样倍数：0=原尺寸(320×480)，1=1/2(160×240)，2=1/4(80×120) */
+static GYpx* capture_scratch; /* 降采样抓屏的整帧暂存（板级 _frame_buf；块平均用，见 PhoneHost_Capture） */
 static int recent_scroll = 0, recent_total = 0, recent_ids[APP_COUNT];
 static GYOBJ recent_viewport, home_strip, home_dots, home_dock;
 static int home_index = 0, home_start_x, home_start_y, home_origin, home_dragged, home_pressed_app = -1;
@@ -1221,9 +1222,18 @@ static void phone_flush(struct GYdisp* disp, const GYrect* a, const GYpx* pixels
 			for (int y = 0; y < a->h; ++y)
 				memcpy(capture_target + (a->y + y) * W + a->x, pixels + y * a->w, a->w * sizeof(GYpx));
 		}
+		else if (capture_scratch != NULL)
+		{
+			/* 降采样抓屏：先把整帧攒到板级暂存（_frame_buf），Refresh 完再由
+			 * PhoneHost_Capture 统一做 div×div 块平均 —— flush 是按 band 回调的，
+			 * 一个平均块可能跨 band，逐 band 算会算错/漏行。 */
+			for (int y = 0; y < a->h; ++y)
+				memcpy(capture_scratch + (a->y + y) * W + a->x,
+				       pixels + y * a->w, a->w * sizeof(GYpx));
+		}
 		else
 		{
-			/* 降采样（小 RAM 目标的降级路径）：按 1<<shift 最近邻取点。
+			/* 板级没有整帧暂存的降级路径（旧行为）：按 1<<shift 最近邻取点。
 			 * 调用方必须用同一倍数申请缓冲并设好 GYimg 宽高 —— 见 phone_shade.c。 */
 			const int div = 1 << capture_shift;
 			const int mask = div - 1;
@@ -2140,6 +2150,57 @@ void PhoneHost_SetCaptureShift(int shift)
 }
 void PhoneHost_Capture(GYpx* pixels)
 {
+	if (capture_shift != 0)
+	{
+		/* 降采样捕获：整帧暂到板级 300KB 整帧缓冲（暂关整帧镜像，防同拍被覆盖），
+		 * Refresh 结束后统一做 div×div 块平均（通道分别求均值、四舍五入）。
+		 * 旧实现是"按 1<<shift 最近邻取点"——直接丢 3/4 像素 ⇒ 竖条/细线出现摩尔纹、
+		 * 预览发虚；块平均后降到 1/2 档（160×240）与预览 1:1，不再放大发虚。
+		 * 调用方按同一 shift 申请缓冲并设 GYimg 宽高（见 phone_shade.c）。 */
+		capture_scratch = BoardScreen_FrameScratch(1);
+		if (capture_scratch != NULL)
+		{
+			const int div = 1 << capture_shift;
+			const int sw = W >> capture_shift;
+			const int sh = H >> capture_shift;
+			uint32 n;
+			int x, y, dx, dy;
+
+			capture_target = pixels;   /* 仅作"正在抓屏"标志（phone_flush 写 capture_scratch） */
+			YMGUI_Obj_Invalidate(ctx->root);
+			YMGUI_Obj_Invalidate(ctx->top_layer);
+			YMGUI_Refresh(ctx);
+			capture_target = NULL;
+
+			n = (uint32)(div * div);
+			for (y = 0; y < sh; ++y)
+			{
+				for (x = 0; x < sw; ++x)
+				{
+					uint32 r = 0, g = 0, b = 0;
+					for (dy = 0; dy < div; ++dy)
+					{
+						const GYpx* row = capture_scratch + (y * div + dy) * W + x * div;
+						for (dx = 0; dx < div; ++dx)
+						{
+							GYpx p = row[dx];
+							r += (uint32)((p >> 11) & 0x1Fu);
+							g += (uint32)((p >> 5) & 0x3Fu);
+							b += (uint32)(p & 0x1Fu);
+						}
+					}
+					r = (r + n / 2u) / n;
+					g = (g + n / 2u) / n;
+					b = (b + n / 2u) / n;
+					pixels[y * sw + x] = (GYpx)((r << 11) | (g << 5) | b);
+				}
+			}
+			capture_scratch = NULL;
+			BoardScreen_FrameScratchDone();
+			return;
+		}
+		/* 板级没给整帧暂存 → 落到下面旧路径（逐 band 最近邻） */
+	}
 	capture_target = pixels;
 	YMGUI_Obj_Invalidate(ctx->root);
 	YMGUI_Obj_Invalidate(ctx->top_layer);

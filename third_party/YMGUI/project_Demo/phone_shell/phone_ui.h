@@ -43,13 +43,16 @@ GYScaleAxis* PhoneUI_ScaleAxis(int* cap);
 /* 快捷开关面板的背景截屏（"拉下通知栏时看到的那张当前画面"）。
  *
  * 全尺寸 320×480 native 像素 = 300 KB；小 RAM 目标申请不到时（本板给 YMGUI 的
- * 大对象池 heap1 只有 212 KB）退到 1/4 线性降采样：80×120 = 19.2 KB。
- * 显示端 preview_image 是 160×240 的 GY_IMG_FIT 图片控件，本来就在缩放显示，
- * 所以 1/4 源图放大上去观感几乎无差 —— 这正是"内存不足就当不了背景"的替代方案。
+ * 大对象池 heap1 只有 212 KB）按 **1/2 → 1/4** 依次降档：
+ *   · 1/2（160×240 = 76.8 KB）—— 本板实际走这档：preview_image 也是 160×240，
+ *     FIT 正好 1:1 显示、不再放大 ⇒ 不发虚；
+ *   · 1/4（PHONE_BACKDROP_SHIFT=2，80×120 = 19.2 KB）—— 最后兜底（heap1 更紧张时）。
+ * 降采样用 **块平均**（2×2 / 4×4 通道均值、四舍五入，见 PhoneHost_Capture），
+ * 不是旧的"最近邻点取"——后者丢 3/4 像素，竖条/细线会出摩尔纹。
  *
  * 注意：这是**降级路径**，不是新契约。申请得到全尺寸就走全尺寸（桌面/自检走那条，
- * 逐像素精确的断言因此仍然成立）；两条路的比例必须让抓屏侧也知道，
- * 由 PhoneHost_SetCaptureShift() 传递（见 phone_shade.c 的用法）。 */
+ * 逐像素精确的断言因此仍然成立）；比例由 PhoneHost_SetCaptureShift() 传递
+ * （见 phone_shade.c 的用法）。 */
 #define PHONE_BACKDROP_SHIFT 2
 #define PHONE_BACKDROP_W     (W >> PHONE_BACKDROP_SHIFT)
 #define PHONE_BACKDROP_H     (H >> PHONE_BACKDROP_SHIFT)
