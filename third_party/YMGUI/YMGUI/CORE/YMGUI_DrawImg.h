@@ -3,6 +3,7 @@
 
 #include "YMGUI_PubType.h"
 #include "YMGUI_Surface.h"
+#include "YMGUI_ScaleBilinear.h"   /* GYScaleAxis：双线性 x 轴表（调用方持有） */
 
 //===========================================================================
 // 图片描述符:native 像素数据(GYpx,与 COLOR_DEPTH 一致)+ 可选 colorkey 透明
@@ -24,5 +25,13 @@ void YMGUI_Draw_Img(GYSURFACE s, GYIMG img, GYcoord x, GYcoord y);
 //  纯机械缩放 —— 不含"等比适配/居中/黑边"策略(那属控件层,见 YMGUI_Image 的 FIT/FILL)。
 //  通用途径:缩略图、DPI 图标、摄像头预览、视频帧显示都用它。
 void YMGUI_Draw_ImgScaled(GYSURFACE s, GYIMG img, GYrect dst);
+
+//双线性缩放 blit 到 dst（中心采样、8 位小数、边界钳制，见 YMGUI_ScaleBilinear.h）。
+//  xaxis 是**调用方持有的**列轴表，容量 xcap（>= dst.w；每项 12 B）。由调用方决定放哪
+//  （库不分配内存；板级可放 SRAM2，避免挤占 DTCM/heap0）。同尺寸可跨帧复用。
+//  以下情况自动回退到最近邻 YMGUI_Draw_ImgScaled：xaxis==NULL / dst.w>xcap /
+//  colorkey 图（透明键语义与插值混合不兼容）。
+void YMGUI_Draw_ImgScaledBilinear(GYSURFACE s, GYIMG img, GYrect dst,
+                                  GYScaleAxis* xaxis, int xcap);
 
 #endif // !YMGUI_DRAWIMG_H

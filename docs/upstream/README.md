@@ -108,7 +108,7 @@ if (!img->use_key) {
 | 手段 | 结果 |
 |---|---|
 | M0-2 微测试 `host_check/test_drawimg.c`：内部 / 左上越界 / 右下越界 / colorkey / band 偏移+窄 clip，共 5 例 FNV-1a64 | **5/5 与改前完全相同** |
-| 宿主 UI 三套脚本（`home/pages/interact`）共 13 张 320×480 raw565 | **13/13 `cmp` 逐字节一致** |
+| 宿主 UI 三套脚本（`home/pages/interact`）共 13 张 320×480 raw565 | **⚠ 该结果作废**：当时 `host_check` 因 phone_shell 引板级符号（`BoardNet_*`/`BoardGallery_*` 等）缺桩而链接失败，跑的是陈旧 exe。M0-1 为等价钳制（无行为差），M0-2 以微测试为准 |
 | 板级构建 `cmake --build build --target ymgui-bin` | 通过，无 `FAILED/undefined` |
 | 尺寸 / RAM | text **1,688,932 → 1,689,052（+120 B）**；data 4,488 不变；bss 769,708 不变（**新增 RAM = 0**） |
 | 上板复核（烧录后） | `g_boot_magic=0x594d4731`、`g_port_rc=0`、`g_ctx_rc=1`、`g_shell_rc=0`、**`g_fault=0`**；A2 `g_ramp_mismatch=0` / `g_gram_mismatch=0`；A1 `g_flush_cyc=1,954,854≈4.89 ms`；heap0 peak 35,752/38,984、heap1 peak 75,800/208,896；`build/m0_after.png` 目视正常 |
@@ -117,4 +117,29 @@ if (!img->use_key) {
 ### 副作用已处理：参考哈希
 代码变了 ⇒ 哈希必变：bin `72608281…` → **`88e4c0c8…`**，elf `af0c0638…` → **`52603524…`**。
 已按约定完成「烧录 → 上板复核 → 更新 `ci/firmware_reference.sha256`（旧基线注释归档，仅留 2 行激活）」。
+
+---
+
+## 六、ScaleBilinear 落地与验证（2026-12-15）
+
+### 改动
+| 文件 | 改动 |
+|---|---|
+| `YMGUI/CORE/YMGUI_ScaleBilinear.h` | **新增**（上游 `c08fef4` 原样）：纯 inline 双线性/最近邻、轴表调用方持有、零分配零浮点 |
+| `YMGUI/CORE/YMGUI_DrawImg.h` | 引入 `ScaleBilinear.h`；声明 `YMGUI_Draw_ImgScaledBilinear(s,img,dst,xaxis,xcap)` |
+| `YMGUI/CORE/YMGUI_DrawImg.c` | 实现 `YMGUI_Draw_ImgScaledBilinear`：中心采样 8 位小数、边界钳制；x 轴用传入表、y 轴每行现算；`use_key` 图 / 轴表缺失 / `dst.w>xcap` 回退最近邻 `YMGUI_Draw_ImgScaled` |
+| `project_Demo/phone_shell/apps/gallery.c` | 照片拉伸改调双线性；列轴表 `gal_xaxis[320]`（3840 B）放 **SRAM2**（`.bss_sram2`，地址 `0x30034c80`，不进 DTCM/heap0） |
+
+### 验证
+| 手段 | 结果 |
+|---|---|
+| `host_check/test_scale.c` 微测试（只链 YMGUI 库）：放大 8×6→18×14 / 缩小→5×4 / 同尺寸==源图 / band 偏移+窄 clip / 与最近邻必不同 / colorkey 回退==最近邻 | **6/6 PASS**（逐像素 == 独立参考实现） |
+| `host_check/scale_demo.c` → `build/scale_demo.png` | 最近邻（左，块状）vs 双线性（右，平滑），目视确认插值生效 |
+| 板级构建 | 通过；text 1,689,052 → **1,689,956（+904 B）**；bss +3840（轴表）；FLASH **1,694,444 B（80.80%）** |
+| 上板（烧录后） | `g_boot_magic=0x594d4731`、`g_shell_rc=0`、`g_fault=0`、A2 双 0；heap0 peak 35,752/38,984、heap1 75,800/208,896（与上版相同）；截图 `build/bilinear_after.png` 与上版**逐字节相同**（`89cab7d6…`） |
+| 参考哈希 | 更新为 bin `2009790d…` / elf `c4fdf9fb…`；`check_firmware_hash.py` 2/2 PASS |
+
+### ⚠ 两点说明
+1. **板上双线性路径本次未被真图触发**：`g_img_count=0`（图库为空 → 相册走矢量回退）。双线性正确性由微测试保证；待库里有真图时用 `gallery_shot.py` 目视复核。
+2. **`host_check` 的 phone_shell 构建当前是坏的**（`phone_shell.c` 引用 22 个 `BoardNet_*/BoardMusic_*` 函数与 5 个全局，宿主无桩 ⇒ 链接失败）。这是既有问题，本次改用"只链 YMGUI 库"的微测试绕过；要恢复宿主 UI 对拍需另补宿主桩（后续任务）。
 

@@ -158,3 +158,47 @@ void YMGUI_Draw_ImgScaled(GYSURFACE s, GYIMG img, GYrect dst)
 		}
 	}
 }
+
+/**
+  * @brief 双线性缩放 blit（中心采样；数学与边界规则见 YMGUI_ScaleBilinear.h）
+  *   轴表：x 用调用方传入的表（一次填 dst.w 项，step=1）；
+  *         y 每行现算 GY_ScaleAxisAt(step=img->w)，只有 2 个标量，不必进表。
+  *   采样位置与最近邻版同一套中心映射（保证同尺寸时与最近邻结果一致）。
+  */
+void YMGUI_Draw_ImgScaledBilinear(GYSURFACE s, GYIMG img, GYrect dst,
+                                  GYScaleAxis* xaxis, int xcap)
+{
+	gy_assert(s && s->buf && img && img->data);
+	gy_log_explain((s == NULL) || (img == NULL), GY_LOG_PtrI, "表面或图片不存在");
+	if (s == NULL || img == NULL || img->data == NULL)
+		return;
+	if (dst.w <= 0 || dst.h <= 0 || img->w <= 0 || img->h <= 0)
+		return;
+	// colorkey 语义与插值混合不兼容；轴表缺失/容量不够也回退最近邻（不降级成不画）
+	if (img->use_key || xaxis == NULL || dst.w > xcap)
+	{
+		YMGUI_Draw_ImgScaled(s, img, dst);
+		return;
+	}
+
+	GYrect vis;
+	if (!GY_Rect_Intersect(&vis, &dst, &s->clip))
+		return;
+	if (!GY_Rect_Intersect(&vis, &vis, &s->buf_area))
+		return;
+
+	// 列轴表：本次目标宽 dst.w 列一次算好（容量已检查 >= dst.w）
+	GY_ScaleAxisInit(xaxis, img->w, dst.w, 1);
+
+	const GYpx* src = (const GYpx*)img->data;
+	for (GYcoord sy = vis.y; sy < vis.y + vis.h; sy++)
+	{
+		GYScaleAxis yaxis = GY_ScaleAxisAt(sy - dst.y, img->h, dst.h, img->w);
+		GYpx* d = (GYpx*)s->buf + (int32)(sy - s->buf_area.y) * s->stride
+		          + (int32)(vis.x - s->buf_area.x);
+		for (GYcoord sx = vis.x; sx < vis.x + vis.w; sx++)
+		{
+			*d++ = GY_ScaleBilinearPx(src, &xaxis[sx - dst.x], &yaxis);
+		}
+	}
+}
