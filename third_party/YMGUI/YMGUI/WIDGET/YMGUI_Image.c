@@ -24,6 +24,17 @@ typedef struct
 	uint8 mode;     //缩放模式 GYimg_scale_mode
 }GYimg_data;
 
+/* 可选的双线性列轴表（调用方持有；NULL = 走最近邻，保持原行为）。
+ * 由 YMGUI_Image_SetScaleAxis 设一次，FIT/FILL 绘制时使用；NONE 不走缩放不受影响。 */
+static GYScaleAxis* s_scale_axis = NULL;
+static int          s_scale_axis_cap = 0;
+
+void YMGUI_Image_SetScaleAxis(GYScaleAxis* axis, int cap)
+{
+	s_scale_axis = axis;
+	s_scale_axis_cap = (axis != NULL) ? cap : 0;
+}
+
 /**
   * @brief 绘制:可选背景 + 按缩放模式显示
   *   NONE 居中原尺寸(旧行为);FIT 等比适配留黑边;FILL 拉伸铺满
@@ -77,7 +88,10 @@ static void imgDrawCb(GYOBJ obj, GYSURFACE s, const GYrect* abs)
 		dst.w = (GYcoord)dw;
 		dst.h = (GYcoord)dh;
 	}
-	YMGUI_Draw_ImgScaled(s, d->src, dst);
+	if (s_scale_axis != NULL)
+		YMGUI_Draw_ImgScaledBilinear(s, d->src, dst, s_scale_axis, s_scale_axis_cap);
+	else
+		YMGUI_Draw_ImgScaled(s, d->src, dst);
 }
 
 static void imgFreeCb(GYOBJ obj)

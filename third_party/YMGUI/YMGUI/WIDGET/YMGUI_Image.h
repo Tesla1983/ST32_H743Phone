@@ -27,4 +27,8 @@ void  YMGUI_Image_SetSrc(GYOBJ img, GYIMG src);//设图片源(标脏)
 void  YMGUI_Image_SetScaleMode(GYOBJ img, GYimg_scale_mode mode);
 GYimg_scale_mode YMGUI_Image_GetScaleMode(GYOBJ img);
 
+//可选：设置双线性缩放的列轴表（调用方持有，容量需 >= 显示宽度；NULL/不足则回退最近邻）。
+//  FIT/FILL 走双线性，NONE（原尺寸）不受影响；轴表在每次绘制时重新填充，可多控件共享。
+void  YMGUI_Image_SetScaleAxis(GYScaleAxis* axis, int cap);
+
 #endif // !YMGUI_IMAGE_H

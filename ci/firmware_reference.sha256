@@ -2344,9 +2344,25 @@
 # 88e4c0c83732003f12371d6798295e95bc14739c4d6e1aca5ee943dd081ed813  ymgui-h743.bin
 # 526035246482302ccc2ffa493f5c0bfa37625388147818b8a22a512c904dc1e6  ymgui-h743.elf
 #
+# ---------------------------------------------------------------- 新基准（2026-12-15 Image FIT/FILL 也走双线性）
+# 属 a 类（功能改动）：YMGUI_Image 的 FIT/FILL 缩放由最近邻改双线性。
+#   · YMGUI_Image.h/.c 新增 YMGUI_Image_SetScaleAxis(axis, cap)：设了轴表则 FIT/FILL 走
+#     YMGUI_Draw_ImgScaledBilinear，未设/容量不足回退最近邻；NONE（原尺寸）不变；
+#   · phone_ui.c/.h 提供共享列轴表 PhoneUI_ScaleAxis()（320 项，SRAM2 .bss_sram2）；
+#     gallery.c 改用共享表（原 gal_xaxis 移除），phone_shade.c 初始化时给预览 Image 挂上该表。
+# 【验收】板级实测（真机）：SWD 触控注入打开控制中心 → 点「截屏」（瓦片 index6 中心 199,190）
+#   → 读 captured 缓冲（80×120，shift=2）用双线性模型放大到 160×240，与截图预览区(80,75,160,240)比：
+#   逐像素 38400/38400 = 100%（SAD=0）；最近邻模型仅 82.8%（SAD 2.96）⇒ FIT 确实走双线性；
+#   host 微测试 test_scale 仍 6/6；「收起」后桌面截图与上版逐字节相同（89cab7d6…）。
+# 上板：g_boot_magic=0x594d4731、g_shell_rc=0、g_fault=0、A2=0；heap 峰值不变。
+# 【尺寸】text 1,689,956 → 1,690,052（+96 B）；bss +8（Image 静态表指针/容量）；FLASH 1,694,548 B（80.80%）。
+# 上一基准（2026-12-15 ScaleBilinear 相册双线性）：
+# 2009790d1d2d57bbfcd77769c5ddc2c5dca95a5fc8aa4bcf8bc2e6540577d27a  ymgui-h743.bin
+# c4fdf9fbe557b1360e58944bea09d496480675219002f7a87e87da3c54d79d98  ymgui-h743.elf
+#
 # ================================================================ 当前激活基线（唯一参与 CI 可复现性比对）
 # ⚠ 更新基线规则：新增基线时，请把**上方所有旧哈希行注释掉**（不要留为激活行），本文件只应
 #   有下面这 2 行处于激活态（非注释）。脚本 ci/check_firmware_hash.py 会比对文件里全部非注释
 #   行，残留的激活旧哈希会导致闸门误报失败。历史基线保留在上方注释块内即可。
-2009790d1d2d57bbfcd77769c5ddc2c5dca95a5fc8aa4bcf8bc2e6540577d27a  ymgui-h743.bin
-c4fdf9fbe557b1360e58944bea09d496480675219002f7a87e87da3c54d79d98  ymgui-h743.elf
+5e526f5dddba15b6f6ae66b2ddad8031587fa49da1d97ecba909f8ce926b898b  ymgui-h743.bin
+68d57b1dc9a55d02704a46676e968f22b24cf1f6298b71525319003495521ae6  ymgui-h743.elf

@@ -28,6 +28,11 @@
 
 #include <math.h>
 #include <stdio.h>
+
+/* 双线性缩放共享列轴表（320 项 GYScaleAxis；板级放 SRAM2 .bss_sram2，不进 DTCM/heap0）。
+ * gallery 与 Image 控件等先后复用同一张表：Draw_ImgScaledBilinear 每次调用都会重填，
+ * 单线程下安全。返回指针，并把容量写进 *cap（可传 NULL）。 */
+GYScaleAxis* PhoneUI_ScaleAxis(int* cap);
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>

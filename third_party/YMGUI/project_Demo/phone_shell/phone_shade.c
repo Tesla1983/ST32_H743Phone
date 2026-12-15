@@ -469,6 +469,11 @@ void PhoneShade_Init(GYCTX context)
 	PhoneUI_label(preview, 18, 25, 284, "截屏预览", INK);
 	preview_image = YMGUI_Creat_Image_Creat(preview, 80, 75, 160, 240);
 	YMGUI_Image_SetScaleMode(preview_image, GY_IMG_FIT);
+	{
+		/* 截图预览走双线性（FIT，源 320×480 → 160×240）；轴表与相册共用 phone_ui 的 SRAM2 表 */
+		int axcap = 0;
+		YMGUI_Image_SetScaleAxis(PhoneUI_ScaleAxis(&axcap), axcap);
+	}
 	PhoneUI_label_ex(preview, 10, 329, 300, "当前画面 · 仅保留本次截屏", MUTED, 2);
 	PhoneUI_button(preview, 72, 369, 176, 42, "返回控制中心", preview_close, ACCENT);
 	YMGUI_Obj_SetHidden(preview, 1);

@@ -29,17 +29,6 @@ typedef struct
 } AppState;
 static AppState state;
 
-/* 双线性缩放的 x 轴表（调用方持有，见 YMGUI_Draw_ImgScaledBilinear）。
- * 320 项 × 12 B = 3840 B；放 SRAM2（.bss_sram2）——不进 DTCM，避免挤占 heap0。
- * 板级由 board_startup 清零；宿主构建没有该段，退化为普通静态数组。 */
-#define GAL_XAXIS_MAX  320
-#if defined(__arm__)
-#define GAL_XAXIS_ATTR __attribute__((section(".bss_sram2")))
-#else
-#define GAL_XAXIS_ATTR
-#endif
-static GYScaleAxis gal_xaxis[GAL_XAXIS_MAX] GAL_XAXIS_ATTR;
-
 static void on_gallery(GYOBJ btn);
 static void on_delete(GYOBJ btn);
 static void on_clear(GYOBJ btn);
@@ -76,8 +65,10 @@ static void gallery_draw_photo(GYOBJ obj, GYSURFACE surface, const GYrect* area)
 		if (BoardGallery_Info(state.gallery_index, &off, &len, &w, &hh) == 0 && w > 0 && hh > 0)
 		{
 			GYimg  img = {px, (GYcoord)w, (GYcoord)hh, 0, 0};
-			GYrect dst = *area;          /* 拉伸铺满面板（双线性；轴表在 SRAM2） */
-			YMGUI_Draw_ImgScaledBilinear(&clipped, &img, dst, gal_xaxis, GAL_XAXIS_MAX);
+			GYrect dst = *area;          /* 拉伸铺满面板（双线性；轴表在 phone_ui 共享） */
+			int axis_cap = 0;
+			GYScaleAxis* axis = PhoneUI_ScaleAxis(&axis_cap);
+			YMGUI_Draw_ImgScaledBilinear(&clipped, &img, dst, axis, axis_cap);
 			return;
 		}
 	}

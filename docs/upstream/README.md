@@ -143,3 +143,28 @@ if (!img->use_key) {
 1. **板上双线性路径本次未被真图触发**：`g_img_count=0`（图库为空 → 相册走矢量回退）。双线性正确性由微测试保证；待库里有真图时用 `gallery_shot.py` 目视复核。
 2. **`host_check` 的 phone_shell 构建当前是坏的**（`phone_shell.c` 引用 22 个 `BoardNet_*/BoardMusic_*` 函数与 5 个全局，宿主无桩 ⇒ 链接失败）。这是既有问题，本次改用"只链 YMGUI 库"的微测试绕过；要恢复宿主 UI 对拍需另补宿主桩（后续任务）。
 
+---
+
+## 七、Image 控件 FIT/FILL 切双线性（2026-12-15）
+
+### 改动
+| 文件 | 改动 |
+|---|---|
+| `YMGUI/WIDGET/YMGUI_Image.h/.c` | 新增 `YMGUI_Image_SetScaleAxis(axis, cap)`：设了轴表则 FIT/FILL 走 `YMGUI_Draw_ImgScaledBilinear`；未设/容量不足回退最近邻；`NONE`（原尺寸）不受影响 |
+| `project_Demo/phone_shell/phone_ui.h/.c` | 新增共享列轴表 `PhoneUI_ScaleAxis(&cap)`（320 项，SRAM2 `.bss_sram2`，地址 `0x30032cd0`） |
+| `apps/gallery.c` | 改用 `PhoneUI_ScaleAxis()`（移除私有 `gal_xaxis`） |
+| `phone_shade.c` | 创建截图预览 Image 时挂上共享轴表（FIT，源 80×120→160×240） |
+
+### 验证（真机逐像素判定）
+抓屏流程：SWD 触控注入（`g_bdtap_*`）打开控制中心 → 点「截屏」瓦片（index 6，中心 199,190）→ 抽屉重开显示预览。
+把板上 `captured` 缓冲（80×120，`capture_shift_used=2`）分别按**双线性**与**最近邻**放大到 160×240，与截图预览区 (80,75,160,240) 逐像素比：
+
+| 模型 | 逐像素一致 | SAD（5/6/5 bit 通道差） |
+|---|---|---|
+| **双线性** | **38400 / 38400 = 100.0%** | **0.000** |
+| 最近邻 | 31804 / 38400 = 82.8% | 2.958 |
+
+- host 微测试 `test_scale` 仍 **6/6**；「收起」后桌面截图与上版逐字节相同（`89cab7d6…`）。
+- 尺寸：text 1,689,956 → 1,690,052（+96 B）；bss +8；FLASH 1,694,548 B（80.80%）。
+- 参考哈希：bin `5e526f5d…` / elf `68d57b1d…`；闸门 2/2 PASS。
+

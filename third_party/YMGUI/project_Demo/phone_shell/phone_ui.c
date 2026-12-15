@@ -8,6 +8,22 @@ static const uint8* font_advances[] = {phone_font_regular_advance, phone_font_di
 									   phone_font_small_advance, phone_font_title_advance};
 static const int font_heights[] = {24, 66, 18, 36};
 
+/* 双线性缩放共享列轴表（见 phone_ui.h）。320 项 × 12 B = 3840 B，放 SRAM2。 */
+#define PHONE_UI_AXIS_MAX  320
+#if defined(__arm__)
+#define PHONE_UI_AXIS_ATTR __attribute__((section(".bss_sram2")))
+#else
+#define PHONE_UI_AXIS_ATTR
+#endif
+static GYScaleAxis s_phone_ui_axis[PHONE_UI_AXIS_MAX] PHONE_UI_AXIS_ATTR;
+
+GYScaleAxis* PhoneUI_ScaleAxis(int* cap)
+{
+	if (cap != NULL)
+		*cap = PHONE_UI_AXIS_MAX;
+	return s_phone_ui_axis;
+}
+
 void PhoneUI_rounded(GYSURFACE surface, const GYrect* area, GYcolor color, int radius, GYopa opa)
 {
 	if (radius > area->h / 2)
