@@ -1,0 +1,120 @@
+# 阶段 0：上游 `c08fef4` 逐文件 diff 三列清单
+
+- 上游基线（本项目 pin）：`665f1bb`（2026-09-29）
+- 上游新版：`c08fef479356452750ede43a9b38d8f800e0edd8`（2026-10-08）
+- 取文件方式：`raw.githubusercontent.com` **逐文件**（大 pack 的 `git fetch` 在本机两次断在 index-pack）
+- 落盘：上游新版源码副本在 `docs/upstream/c08fef4/`（保持仓库相对路径）；基线副本仅用于本地 diff，不入库
+- 复现（新增/重取某文件）：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Yao-Mi/YMGUI/c08fef479356452750ede43a9b38d8f800e0edd8/<相对路径> \
+       -o docs/upstream/c08fef4/<相对路径>
+  ```
+- 量化口径：`+adds/-dels` = 相对 `665f1bb` 的行增删；「上游改动行数 / 本地改动行数」= `diff -U0` 的 `+/-` 行计数
+
+---
+
+## 一、已修改文件（10 个）——三列清单
+
+> 列②「重叠」= 上游与本地**是否改了同一批函数/同一段代码**。重叠 ≠ 冲突不可解，但**必须逐段手工吸收**，不能整文件覆盖。
+
+| 文件 | ① 上游改了什么（实质） | ② 与本地重叠 | ③ 是否取 |
+|---|---|---|---|
+| `YMGUI/GUI/YMGUI_Invalidate.c`<br>上游 +319/−76 · 本地 +165/−5 | ①band 行数改 **uint32 计算并先钳制到 `dirty.h` 再转 int16**；②**合并前按屏幕裁剪**（`YMGUI_DirtyClipEnabled`，防离屏矩形把两个无关脏区桥接成大框）；③新增 `InvalidateVisibleArea`（含祖先 `ClipChildren` 裁剪）；④`drawObjRec` 先与 band 裁剪区相交再调 `draw_cb`；⑤新增 **draw plan / 不透明遮挡**（`collectDraw`、最多 4 段可见 clip、top→bottom 扣减不透明并集）+ 诊断 `candidates/skipped` | **是**（双方都改 Refresh/band 与 drawObjRec） | **部分取**：立即取①（3 行防御修复，见 §三）；②③⑤暂缓（属遮挡计划，需逐控件 `OpaqueRect` 审计 + 工作区 RAM） |
+| `YMGUI/GUI/YMGUI_Invalidate.h`<br>+10/−0 · 本地 +53/−0 | 导出 `YMGUI_DirtyClipEnabled`、`YMGUI_DrawStats_GetAndReset` 等新符号 | 是 | 跟随 `.c`；本次不动 |
+| `YMGUI/CORE/YMGUI_DrawFill.c`<br>+87/−29 · 本地 +114/−11 | 16 位 `GY_OPA_COVER` 路径改用 **8 像素 `GYpx pixels[8]` + `memcpy` 批量填充**（注释明确"避免 uint16 buffer 转 uint32 指针写的有效类型/对齐假设"）；其余为等价整数除法、背景像素缓存 | **是**（同一 `YMGUI_Draw_Fill` 内层） | **取**：把"不透明 8px memcpy"单独搬来 benchmark（我们本地仍是逐像素 `for` 循环，opaque 11.07 cy/px，memcpy 有望更低）；**不整体替换** |
+| `YMGUI/CORE/YMGUI_DrawText.c`<br>+154/−79 · 本地 +104/−8 | `resolveGlyph` 增加 **resolved 后、读 bitmap 前检查 clip/buffer**（防同一字模跨 band 重复读/越界）；`blitGlyph` 大改（+52 行） | **是**（同一 `blitGlyph`/`resolveGlyph`） | **暂缓**：我们 P1-4 已测 `blitGlyph` 深挖上限仅 7%、文字整帧 ~2.4ms，ROI 低；仅"读 bitmap 前 clip 检查"可独立评估 |
+| `YMGUI/CORE/YMGUI_DrawImg.c`<br>+71/−31 · 本地 +65/−14 | ①**不透明图（`!use_key`）按行 `memcpy` 直拷**（同尺寸路径）；②`Draw_ImgScaled` 增加**源列缓存 `columns[]`**（缩放时避免重复取列）与 letterbox；③多处边界收窄 | **是**（同一 `Draw_Img`/`Draw_ImgScaled`） | **取**：①行 `memcpy`（相册整图直绘立刻受益，见 §三）；②缩放路径随 A1 再评估 |
+| `YMGUI/WIDGET/YMGUI_EditView.c`<br>+16/−4 · 本地 +5/−4 | 插/删/退格后 **`sel_anchor = -1`**；事件里**钳制 `cursor>len→len`、`sel_anchor>len→-1`**（"失效/塌缩锚点不得删到文本外"）；`pos==cursor` 时不建选区；接入 `TextActions` | **是**（同 `backspace/delChar/hasSel`） | **部分取**：锚点重置/钳制这几行**可剥离**（见 §三）；`TextActions` 调用不取。**前提：先在本板复现该缺陷** |
+| `YMGUI/WIDGET/YMGUI_TextInput.c`<br>+20/−6 · 本地 +6/−3 | 同上锚点修复；新增 `insertSpan` 后重置锚点；`ensureCursorVisible` | 是 | 同 EditView |
+| `YMGUI/CONFIG/YMGUI_Mem.h`<br>+3/−2 · 本地 同 | **纯注释**改写（"区域由平台映射…不限定芯片/物理地址"），无功能变化 | 否（本地未改） | **不取**（我们已重写 `YMGUI_Mem.c` 接板级双档堆） |
+| `project_Demo/phone_shell/apps/gallery.c`<br>+137/−3 · 本地 +299/−10 | 新增**双指缩放**：`pinch/ids[2]/anchor_zoom`、`gallery_touch(points,count)`（多点入口）、`GY_TouchDistance/ISqrt`、100–300%、`snprintf "双指缩放/%d%%"`；预览缓存 `GY_malloc1(284*230*2)` **=130,640 B** | **是**（双方大改） | **不取整体**：①预览缓存 127.6 KB > heap1 余量（~117 KB），放不下；②依赖**多点事件入口**（本库只有单点 `YMGUI_Inject_Pointer`）。**仅作 ScaleBilinear 用法参考** |
+| `project_Demo/phone_shell/phone_ime.c`<br>+66/−2 · 本地 +245/−12 | 候选池迁到 **memory1 动态工作区** + `Resource` 加载词典；失败回收 | 是（双方大改，目标同类） | **不取**：我们已用 `YMGUI_IME_PHRASES_XIP`（词组常驻 QSPI、零 RAM 索引）解决同类问题，方案不同但已达标 |
+
+---
+
+## 二、新增文件（13 个，上游没有、本地也没有）
+
+| 文件 | 作用（一句话） | 取/不取 |
+|---|---|---|
+| `YMGUI/CORE/YMGUI_ScaleBilinear.h` | 纯 inline 双线性/最近邻缩放，调用方给轴表，零分配零浮点 | **取**（A1 核心） |
+| `YMGUI/COMMON/MATH/YMGUI_TouchGesture.h` | 仅「两点距离 + 整数 isqrt」两个小工具 | **取**（随 A1/缩放用；别高估） |
+| `docs/AT32_PORT_REVIEW.md` | AT32 移植经验→库改动对照表 | **取**（只读） |
+| `YMGUI/HAL/YMGUI_StagedFlush.c/.h` | 分块发送 + "完成/中止 DMA 再返回"契约 | 暂缓（改刷新通路时再引入） |
+| `YMGUI/CORE/YMGUI_FontCache.c/.h` | 字模位图 LRU 缓存（32/128 项） | 不取（文字仅 ~2.4ms，ROI 低） |
+| `YMGUI/CONFIG/YMGUI_Arena.c/.h` | 区分配器（used/peak/最大连续） | 不取（已有 `board_alloc` 双档堆 + `g_h0/g_h1`） |
+| `YMGUI/HAL/YMGUI_Resource.c/.h` | 外存资源读写后端回调 | 不取（已有 FatFs + XIP/indirect 双模） |
+| `YMGUI/HAL/YMGUI_Bus.c/.h` | GUI/worker/LCD 总线所有权 | 不取（单线程裸机无抢占） |
+| `YMGUI/WIDGET/YMGUI_TextActions.c/.h` | 触屏文字操作菜单（选择/复制） | 暂缓（产品功能，且 IME 修复与它耦合） |
+| `tests/test_port.c` / `test_port_support.c` / `phone_shell/tests/test_portable.c` | 移植回归测试（优化开关前后 framebuffer 逐字节比较） | **取范式**（借进 `host_check`） |
+| `project_Demo/phone_shell/phone_runtime.h` | 无 SDL 平台的启动/刷新/清理/按键抽象 | 暂缓（我们已有裸机主循环） |
+
+---
+
+## 三、可立即落地的最小修复（2 项，均为"只搬片段"）
+
+### M0-1　band 行数钳制（`YMGUI_Invalidate.c`，3 行）
+
+**本地**（`third_party/YMGUI/YMGUI/GUI/YMGUI_Invalidate.c:353`）：
+```c
+GYcoord band_h = (GYcoord)(cap / (uint32)tw);
+if (band_h < 1)
+    band_h = 1;
+```
+**上游**：
+```c
+uint32 rows = cap / (uint32)tw;
+if (rows > (uint32)dirty.h)
+    rows = (uint32)dirty.h;
+GYcoord band_h = (GYcoord)rows;
+if (band_h < 1)
+    band_h = 1;
+```
+**风险坦白**：当前 `cap = 320×32 = 10240`，`cap/tw` 最大 10240 < 32767，**今天不会溢出**；这是**防御性修复**——一旦把 band buffer 加大到 >32767 像素（如 `DRAW_BAND_ROWS ≥ 103`）或改用整屏 buffer 就会炸。代价 3 行，收益是"永不炸"，值得先上。
+
+### M0-2　不透明图按行 memcpy（`YMGUI_DrawImg.c`）
+
+**本地**（`YMGUI_DrawImg.c:35-39`）：逐像素 `GYpx p = srow[ix];` 写。
+**上游**：同尺寸不透明路径直接
+```c
+if (!img->use_key) {
+    memcpy(out, srow + vis.x - x, vis.w * sizeof(GYpx));
+    continue;
+}
+```
+**收益**：相册整图直绘（原尺寸、无透明键）直接走行拷贝；`memcpy` 在 M7 + AXI 上通常优于逐像素 store。**代价**：5 行。**注意**：必须与本地已有的边界收窄逻辑对齐，不能覆盖本地改动。
+
+---
+
+## 四、结论
+
+- **可立刻做**：M0-1（3 行）、M0-2（5 行）、取 `ScaleBilinear.h` + `TouchGesture.h` + `AT32_PORT_REVIEW.md` + `test_port` 范式。
+- **必须手工吸收、禁止整文件覆盖**：`Invalidate`、`DrawFill`、`DrawText`、`DrawImg`、`EditView`、`TextInput`（6 个文件双方都改过）。
+- **不取**：`Mem.h`（纯注释）、`gallery.c`（127.6 KB 预览缓冲超 heap1 余量 + 依赖多点入口）、`phone_ime.c`（已有等价方案）、`Arena/Resource/Bus/FontCache`。
+- **下一步（阶段 1）**：先落 M0-1 + M0-2，用 `host_check` 逐字节对拍 + 板上 `gallery_shot`/`frame_grab` 目视，确认无回归后再谈 Invalidate 的裁剪/遮挡计划。
+
+---
+
+## 五、M0-1 / M0-2 落地与验证结果（2026-12-15）
+
+### 改动（2 文件，均为"行为等价"重构）
+| 文件 | 改动 |
+|---|---|
+| `YMGUI/GUI/YMGUI_Invalidate.c` | band 行数改 `uint32 rows = cap/tw; if (rows > dirty.h) rows = dirty.h;` 再转 `GYcoord`（原为直接强转） |
+| `YMGUI/CORE/YMGUI_DrawImg.c` | 新增 `#include <string.h>`；`!img->use_key` 路径改**整行 `memcpy`**，且先把 `vis` 与 `buf_area` 求交（等价替换原逐像素 `GY_PutPx`）；colorkey 路径保持逐像素 |
+
+> 更正上一轮报告口径：本地 `DrawFill` **已有 32-bit 双像素快路径**（`use32`），并非纯逐像素；上游的 8px `memcpy` 是另一种写法，需 benchmark 后再定。
+
+### 验证（要求"逐字节不变"）
+| 手段 | 结果 |
+|---|---|
+| M0-2 微测试 `host_check/test_drawimg.c`：内部 / 左上越界 / 右下越界 / colorkey / band 偏移+窄 clip，共 5 例 FNV-1a64 | **5/5 与改前完全相同** |
+| 宿主 UI 三套脚本（`home/pages/interact`）共 13 张 320×480 raw565 | **13/13 `cmp` 逐字节一致** |
+| 板级构建 `cmake --build build --target ymgui-bin` | 通过，无 `FAILED/undefined` |
+| 尺寸 / RAM | text **1,688,932 → 1,689,052（+120 B）**；data 4,488 不变；bss 769,708 不变（**新增 RAM = 0**） |
+| 上板复核（烧录后） | `g_boot_magic=0x594d4731`、`g_port_rc=0`、`g_ctx_rc=1`、`g_shell_rc=0`、**`g_fault=0`**；A2 `g_ramp_mismatch=0` / `g_gram_mismatch=0`；A1 `g_flush_cyc=1,954,854≈4.89 ms`；heap0 peak 35,752/38,984、heap1 peak 75,800/208,896；`build/m0_after.png` 目视正常 |
+| 参考哈希 | 已更新为 bin `88e4c0c8…` / elf `52603524…`（旧基准注释归档），`check_firmware_hash.py` **2/2 PASS** |
+
+### 副作用已处理：参考哈希
+代码变了 ⇒ 哈希必变：bin `72608281…` → **`88e4c0c8…`**，elf `af0c0638…` → **`52603524…`**。
+已按约定完成「烧录 → 上板复核 → 更新 `ci/firmware_reference.sha256`（旧基线注释归档，仅留 2 行激活）」。
+

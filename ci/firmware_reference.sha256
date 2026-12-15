@@ -2309,9 +2309,25 @@
 #   再导另一张 bt_recv.bmp（非 BMP 内容）走原错误路径 rc=4 ⇒ 去重不会误伤不同文件。
 #   之后用 mode 3 清空图库，恢复原状（count=0）；抽样 5 段逐字节一致。
 #
+# ---------------------------------------------------------------- 新基准（2026-12-15 上游回流 M0-1 + M0-2）
+# 属 ci/README.md 允许更新的第 a 类：**有意为之的功能/正确性改动**（吸收上游 c08fef4 的两处"行为等价"片段）：
+#   ① YMGUI_Invalidate.c：band 行数先 uint32 计算并钳到 dirty.h，再转 GYcoord
+#      （原直接强转；块宽极小时 cap/tw 可能 >32767 → int16 变负）。属防御性修复。
+#   ② YMGUI_DrawImg.c：不透明图（!use_key）改整行 memcpy（原逐像素 GY_PutPx）；
+#      先求 vis∩buf_area 再直写，写入集合与逐像素版逐字节等价。colorkey 路径不变。
+# 【验收】① host 微测试 host_check/test_drawimg.c 5/5 哈希与改前相同；
+#          ② 宿主三套脚本 home/pages/interact 共 13 张 raw565 逐字节一致；
+#          ③ 上板：g_boot_magic=0x594d4731、g_shell_rc=0、g_fault=0；
+#             A2 复测 g_ramp_mismatch=0 / g_gram_mismatch=0；A1 整屏 flush=1,954,854 cyc≈4.89ms；
+#             heap0 peak 35,752/38,984、heap1 peak 75,800/208,896；截图 build/m0_after.png 目视正常。
+# 【尺寸】text 1,688,932 → 1,689,052（+120 B）；data/bss 不变（新增 RAM 0）；FLASH 1,693,540 B（80.75%）。
+# 上一基准（2026-10-18，第四十一版）：
+# 72608281cc9d28e8357200f11a6694b5b8b4b580cd16de82070e5a08d63fc66e  ymgui-h743.bin
+# af0c0638767831e22b6c886533f97b4818a5ba9a1d793bf83d9369d3ae0368be  ymgui-h743.elf
+#
 # ================================================================ 当前激活基线（唯一参与 CI 可复现性比对）
 # ⚠ 更新基线规则：新增基线时，请把**上方所有旧哈希行注释掉**（不要留为激活行），本文件只应
 #   有下面这 2 行处于激活态（非注释）。脚本 ci/check_firmware_hash.py 会比对文件里全部非注释
 #   行，残留的激活旧哈希会导致闸门误报失败。历史基线保留在上方注释块内即可。
-72608281cc9d28e8357200f11a6694b5b8b4b580cd16de82070e5a08d63fc66e  ymgui-h743.bin
-af0c0638767831e22b6c886533f97b4818a5ba9a1d793bf83d9369d3ae0368be  ymgui-h743.elf
+88e4c0c83732003f12371d6798295e95bc14739c4d6e1aca5ee943dd081ed813  ymgui-h743.bin
+526035246482302ccc2ffa493f5c0bfa37625388147818b8a22a512c904dc1e6  ymgui-h743.elf

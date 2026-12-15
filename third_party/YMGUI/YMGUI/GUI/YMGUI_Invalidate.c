@@ -350,7 +350,14 @@ static void refreshOneRect(GYCTX ctx, GYDISP disp, const GYrect* rect, GYpx** pc
 		GYcoord tw = (tx + tile_w <= dirty.x + dirty.w) ? tile_w : (dirty.x + dirty.w - tx);
 		s.stride = tw;//buffer 每行 = 本列块宽度
 		//本列块每条 band 能容纳的行数 = 容量 / 块宽
-		GYcoord band_h = (GYcoord)(cap / (uint32)tw);
+		//⚠ 先以 uint32 计算，并钳到 dirty.h，**最后才转 GYcoord(int16)**：
+		//   块宽很小时 cap/tw 可能超过 32767，直接强转会变负 → band 步进负值/
+		//   一行不刷。钳到 dirty.h 不改变循环次数（band 本来也不会超出脏区高），
+		//   只是把"将来把 buffer 加大"时的隐患提前挡住。
+		uint32 rows = cap / (uint32)tw;
+		if (rows > (uint32)dirty.h)
+			rows = (uint32)dirty.h;
+		GYcoord band_h = (GYcoord)rows;
 		if (band_h < 1)
 			band_h = 1;
 		//纵向按 band_h 切行

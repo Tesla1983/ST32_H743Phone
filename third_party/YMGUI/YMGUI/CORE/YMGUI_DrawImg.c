@@ -2,6 +2,7 @@
 #include "YMGUI_DrawPx.h"
 #include "YMGUI_Geom.h"
 #include "YMGUI_Debug.h"
+#include <string.h>   /* memcpy：不透明图整行直拷（M0-2）*/
 
 /**
   ***************************************************************************************************************************
@@ -28,6 +29,25 @@ void YMGUI_Draw_Img(GYSURFACE s, GYIMG img, GYcoord x, GYcoord y)
 	GYrect vis;
 	if (!GY_Rect_Intersect(&vis, &imgr, &s->clip))
 		return;
+
+	// ⚠ 不透明图（无 colorkey）：整行直拷。必须先把 vis 与 buf_area 求交 ——
+	//   直写按 (屏幕−buf_area) 算目标指针，未求交就会越界写；原 GY_PutPx 是靠
+	//   buf_area 兜底检查跳过这些像素的。求交后写入集合与逐像素版**完全等价**。
+	if (!img->use_key)
+	{
+		if (!GY_Rect_Intersect(&vis, &vis, &s->buf_area))
+			return;
+		for (GYcoord sy = vis.y; sy < vis.y + vis.h; sy++)
+		{
+			GYcoord iy = sy - y;//图片内行
+			const GYpx* srow = img->data + (int32)iy * img->w;
+			GYpx* d = (GYpx*)s->buf
+			          + (int32)(sy - s->buf_area.y) * s->stride
+			          + (int32)(vis.x - s->buf_area.x);
+			memcpy(d, srow + (vis.x - x), (size_t)vis.w * sizeof(GYpx));
+		}
+		return;
+	}
 
 	for (GYcoord sy = vis.y; sy < vis.y + vis.h; sy++)
 	{
