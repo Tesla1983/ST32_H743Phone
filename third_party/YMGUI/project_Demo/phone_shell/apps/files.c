@@ -291,10 +291,15 @@ static void file_list_refresh(void)
 
 		if (state.pic_n <= 0)
 			snprintf(preview, sizeof(preview), "%s 下没有文件", dir);
-		else
+		else if (pic_max_scroll() > 0)
 			snprintf(preview, sizeof(preview),
 				"%s 共 %d 个文件\n上下滑动查看 · %s",
 				dir, state.pic_n, act);
+		else
+			/* 内容装得下（≤4 条）时**别写"上下滑动查看"**：列表本来就滑不动，
+			 * 用户按提示去滑只会以为"照片页无法下滑"。直接给可做的动作提示。 */
+			snprintf(preview, sizeof(preview),
+				"%s 共 %d 个文件\n%s", dir, state.pic_n, act);
 
 		/* 操作结果/提示接在后面（删除成功/失败、请先选中…）*/
 		if (state.hint[0])
@@ -747,15 +752,12 @@ static void pic_draw_bar(GYSURFACE surface, const GYrect* area)
 
 	if (state.pic_n <= 0) return;               /* 空分类：不画 */
 
-	/* 内容没超出视口 ⇒ 画一根"满高浅色"滑块：告诉用户右侧确实是滚动条、
-	 *   而且已经全部看完了。旧实现直接不画，看起来像"边条丢了"。 */
+	/* 内容没超出视口（≤4 条，滑不动）⇒ **什么都不画**。
+	 * 旧实现会画一根"满高浅色块"来示意"已看完"，但它在浅色托盘上就是一条
+	 * 孤零零的灰竖条（6×180px），看着像坏掉的滑块/按钮（2026-12-16 用户现场）：
+	 * 列表根本不需要滚动时，最干净的做法就是没有滚动条。 */
 	if (ch <= vh)
-	{
-		GYrect full = {(GYcoord)bx, (GYcoord)((int)area->y + 2), (GYcoord)PIC_BAR_W,
-					   (GYcoord)(vh - 4)};
-		PhoneUI_rounded(surface, &full, RGB(203, 210, 220), PIC_BAR_W / 2, GY_OPA_COVER);
 		return;
-	}
 
 	th = (int)(((int64_t)vh * vh) / ch);
 	th = GYLimitMaxMin(PIC_BAR_MIN, th, vh);
@@ -1913,5 +1915,38 @@ static intptr_t app_inspect(const char* name, int index)
 	return 0;
 }
 
+/* PhoneApp.show：每次重新打开 App 都会调（含从 HOME 返回后再进）。
+ * ⚠ 离开 App 再回来会保留上次所在分类（state 不动），若中间卡上文件变了
+ *   （导入/删除/PC 拷图），旧的扫描表不会自己更新 ⇒ 列表/计数是旧的
+ *   （2026-12-16 实测：删掉 6 张图后重开文件管理仍显示 8 张）。这里按当前分类重扫。 */
+static void app_show(const char* argument)
+{
+	(void)argument;
+	if (state.file_folder == 0)
+	{
+		int n = BoardPic_Scan();
+		state.pic_n = (n > 0) ? n : 0;
+		if (state.pic_sel >= state.pic_n) state.pic_sel = -1;
+		pic_clamp();
+		file_list_refresh();
+	}
+	else if (state.file_folder == 2)
+	{
+		int n = BoardNote_Scan();
+		state.pic_n = (n > 0) ? n : 0;
+		if (state.pic_sel >= state.pic_n) state.pic_sel = -1;
+		pic_clamp();
+		file_list_refresh();
+	}
+	else if (state.file_folder == FOLDER_MUSIC)
+	{
+		int n = BoardMusic_Scan();
+		state.pic_n = (n > 0) ? n : 0;
+		if (state.pic_sel >= state.pic_n) state.pic_sel = -1;
+		pic_clamp();
+		file_list_refresh();
+	}
+}
+
 const PhoneApp PhoneApp_files = {
-	.key = "files", .title = "文件管理", .color = RGB(231, 173, 65), .icon = ICON_FILES, .create = app_create, .tick = app_tick, .inspect = app_inspect, .back = app_back, .destroy = app_destroy};
+	.key = "files", .title = "文件管理", .color = RGB(231, 173, 65), .icon = ICON_FILES, .create = app_create, .show = app_show, .tick = app_tick, .inspect = app_inspect, .back = app_back, .destroy = app_destroy};

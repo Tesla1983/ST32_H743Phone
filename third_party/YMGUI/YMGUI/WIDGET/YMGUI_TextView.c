@@ -417,6 +417,20 @@ void YMGUI_TextView_SetTextColor(GYOBJ tv, GYcolor color)
 }
 
 /**
+  * @brief 设背景色(随 tv->bg_color 同步,标脏)
+  *   创建默认 d->bg=0x1C1C24(深色面板)；浅色页面必须先改底色再设深色字，
+  *   否则就是"深灰字压黑底"（文件管理说明区实测看不清）。
+  */
+void YMGUI_TextView_SetBgColor(GYOBJ tv, GYcolor color)
+{
+	gy_assert(tv && tv->user_data);
+	gy_log_explain((tv == NULL) || (tv->user_data == NULL), GY_LOG_PtrI, "文本视图或数据不存在");
+	((GYtv_data*)tv->user_data)->bg = color;
+	tv->bg_color = color;
+	YMGUI_Obj_Invalidate(tv);
+}
+
+/**
   * @brief 设滚动位置(钳制),标脏
   */
 void YMGUI_TextView_SetScroll(GYOBJ tv, GYcoord scroll_y)

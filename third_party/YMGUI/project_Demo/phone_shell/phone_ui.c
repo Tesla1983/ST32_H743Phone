@@ -793,8 +793,12 @@ GYOBJ PhoneUI_app_text(GYOBJ parent, int x, int y, int w, int h, const char* val
 	YMGUI_TextView_SetLineHeight(obj, 24);
 	/* ⚠ 2026-10-18 修：原色 RGB(234,238,247) 是给**深色面板**用的近白色，
 	 *   而这里的父容器是 app view（浅色 PAPER=RGB(246,247,251)）⇒ 白底白字、
-	 *   说明区看起来一片空白（"内容没渲染出来"的假象）。改用正文灰。 */
+	 *   说明区看起来一片空白（"内容没渲染出来"的假象）。改用正文灰。
+	 * ⚠ 2026-12-16 补修：TextView 自带默认深色底（d->bg=0x1C1C24 给深色面板用），
+	 *   只改字色 ⇒ **深灰字压黑底**（实测底 24,28,32 / 字 80,92,104，几乎看不清）。
+	 *   这里必须同时把 TextView 背景改成页面底色 PAPER —— 浅底深字才匹配。 */
 	YMGUI_TextView_SetTextColor(obj, RGB(86, 94, 106));
+	YMGUI_TextView_SetBgColor(obj, PAPER);
 	YMGUI_TextView_SetText(obj, value);
 	return obj;
 }

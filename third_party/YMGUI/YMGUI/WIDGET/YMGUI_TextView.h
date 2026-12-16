@@ -30,6 +30,8 @@ void  YMGUI_TextView_SetWrap(GYOBJ tv, uint8 on);
 void  YMGUI_TextView_SetLineHeight(GYOBJ tv, GYcoord line_h);
 //文字颜色
 void  YMGUI_TextView_SetTextColor(GYOBJ tv, GYcolor color);
+//背景色（默认深色底 0x1C1C24 是给深色面板的；浅色页面必须改成页面底色，否则深灰字压黑底看不清）
+void  YMGUI_TextView_SetBgColor(GYOBJ tv, GYcolor color);
 //设滚动位置(钳到 [0, 内容高-视口高]),标脏
 void  YMGUI_TextView_SetScroll(GYOBJ tv, GYcoord scroll_y);
 GYcoord YMGUI_TextView_GetScroll(GYOBJ tv);
