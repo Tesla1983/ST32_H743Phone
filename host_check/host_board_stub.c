@@ -303,31 +303,27 @@ int BoardGallery_Clear(void)
     return 0;
 }
 
-/* ===================== 文件管理器：照片 / 笔记（空目录）===================== */
+/* ===================== 文件管理器：照片（宿主虚拟 1 张，供 UI 交互回归）===================== */
 
-int BoardPic_Scan(void) { return 0; }
-int BoardPic_Count(void) { return 0; }
+int BoardPic_Scan(void) { return 1; }
+int BoardPic_Count(void) { return 1; }
 
 int BoardPic_Name(int i, char* out, int n)
 {
-    (void)i;
-    copy_text(out, n, "");
-    return -1;
+    if (i != 0) { copy_text(out, n, ""); return -1; }
+    copy_text(out, n, "demo.bmp");
+    return 0;
 }
 
 int BoardPic_Size(int i, uint32_t* size)
 {
-    (void)i;
     if (size) *size = 0u;
-    return -1;
+    if (i != 0) return -1;
+    if (size) *size = 1234u;
+    return 0;
 }
 
-int BoardPic_Import(int i)
-{
-    (void)i;
-    return -1;
-}
-
+int BoardPic_Import(int i) { return i == 0 ? 0 : -1; }
 int BoardPic_Busy(void) { return 0; }
 int BoardPic_LastRc(void) { return 0; }
 int BoardPic_Delete(int i) { (void)i; return 2; }
@@ -378,62 +374,149 @@ const char* BoardBt_Name(void) { return ""; }
 int BoardBt_LastRc(void) { return 0; }
 const char* BoardBt_StatusText(void) { return ""; }
 
-/* ===================== 音乐（空 /YMGUI/MUSIC）===================== */
+/* ===================== 音乐（宿主虚拟 1 首曲目，供 UI 交互回归）=====================
+ * 宿主没有 TF 卡也没有 ESP32 音频链路；给一条确定性的虚拟曲目，让音乐 App 的
+ * 播放/暂停/进度/切歌 UI 状态机与自检（--selftest）可以走通。 */
 
-int BoardMusic_Scan(void) { return 0; }
-int BoardMusic_Count(void) { return 0; }
+static const char s_host_music_name[] = "demo.wav";
+static const char s_host_music_path[] = "/YMGUI/MUSIC/demo.wav";
+static int      s_music_playing = 0;
+static int      s_music_paused = 0;
+static uint32_t s_music_pos_ms = 0u;
+static uint32_t s_music_total_ms = 0u;
+
+int BoardMusic_Scan(void) { return 1; }
+int BoardMusic_Count(void) { return 1; }
 
 int BoardMusic_Name(int i, char* out, int n)
 {
-    (void)i;
-    copy_text(out, n, "");
-    return -1;
+    if (i != 0) { copy_text(out, n, ""); return -1; }
+    copy_text(out, n, s_host_music_name);
+    return 0;
 }
 
 int BoardMusic_Size(int i, uint32_t* size)
 {
-    (void)i;
     if (size) *size = 0u;
-    return -1;
+    if (i != 0) return -1;
+    if (size) *size = 44100u * 2u * 10u;   /* 10 s / 44.1 kHz / 16 bit 单声道 */
+    return 0;
 }
 
 int BoardMusic_Path(int i, char* out, int n)
 {
-    (void)i;
-    copy_text(out, n, "");
-    return -1;
+    if (i != 0) { copy_text(out, n, ""); return -1; }
+    copy_text(out, n, s_host_music_path);
+    return 0;
 }
 
 int BoardMusic_Delete(int i) { (void)i; return 2; }
-int BoardMusic_Play(int i) { (void)i; return -1; }
+
+int BoardMusic_Play(int i)
+{
+    if (i != 0) return -1;
+    s_music_playing = 1;
+    s_music_paused = 0;
+    s_music_pos_ms = 0u;
+    s_music_total_ms = 120000u;
+    return 0;
+}
+
 int BoardMusic_PlayFile(const char* path) { (void)path; return -1; }
-void BoardMusic_Stop(void) {}
-int BoardMusic_Playing(void) { return 0; }
+
+void BoardMusic_Stop(void)
+{
+    s_music_playing = 0;
+    s_music_paused = 0;
+    s_music_pos_ms = 0u;
+    s_music_total_ms = 0u;
+}
+
+int BoardMusic_Playing(void) { return s_music_playing; }
 int BoardMusic_LastRc(void) { return 0; }
-uint32_t BoardMusic_ElapsedMs(void) { return 0u; }
-uint32_t BoardMusic_TotalMs(void) { return 0u; }
-int BoardMusic_Seek(uint32_t ms) { (void)ms; return -1; }
-int BoardMusic_Pause(void) { return -1; }
-int BoardMusic_Resume(void) { return -1; }
-int BoardMusic_Paused(void) { return 0; }
+uint32_t BoardMusic_ElapsedMs(void) { return s_music_pos_ms; }
+uint32_t BoardMusic_TotalMs(void) { return (s_music_playing || s_music_paused) ? s_music_total_ms : 0u; }
+
+int BoardMusic_Seek(uint32_t ms)
+{
+    if (!s_music_playing && !s_music_paused) return -1;
+    if (ms > s_music_total_ms) ms = s_music_total_ms;
+    s_music_pos_ms = ms;
+    return 0;
+}
+
+int BoardMusic_Pause(void)
+{
+    if (!s_music_playing) return -1;
+    s_music_playing = 0;
+    s_music_paused = 1;
+    return 0;
+}
+
+int BoardMusic_Resume(void)
+{
+    if (!s_music_paused) return -1;
+    s_music_paused = 0;
+    s_music_playing = 1;
+    return 0;
+}
+
+int BoardMusic_Paused(void) { return s_music_paused; }
 
 int BoardMusic_CurrentName(char* out, int n)
 {
-    copy_text(out, n, "");
-    return -1;
+    if (!s_music_playing && !s_music_paused) { copy_text(out, n, ""); return -1; }
+    copy_text(out, n, s_host_music_name);
+    return 0;
 }
 
-/* ===================== 录音机 / 录音列表（无设备、无条目）===================== */
+/* ===================== 录音机 / 录音列表（宿主虚拟一段，供 UI 交互回归）=====================
+ * 宿主机没有 ES8311/I2S；给一个最小虚拟录音会话：Start→录中，ElapsedMs 按调用次数
+ * 递增 50 ms（与 --selftest 的 step_time 50 ms 切片同节拍），Stop→收尾。
+ * ⚠ 只为 UI 状态机自检；不代表真实音频数据。 */
 
-int BoardRec_Start(void) { return -1; }
-int BoardRec_Stop(void) { return 0; }
-int BoardRec_Active(void) { return 0; }
-int BoardRec_Pending(void) { return 0; }
-uint32_t BoardRec_ElapsedMs(void) { return 0u; }
-uint32_t BoardRec_Bytes(void) { return 0u; }
-const char* BoardRec_Name(void) { return ""; }
+static int      s_rec_active = 0;
+static int      s_rec_pending = 0;
+static int      s_rec_last_rc = 0;
+static uint32_t s_rec_elapsed_ms = 0u;
+static uint32_t s_rec_bytes = 0u;
+static const char s_rec_name[] = "REC_0001.WAV";
+
+int BoardRec_Start(void)
+{
+    if (s_rec_active) return -1;
+    s_rec_active = 1;
+    s_rec_pending = 0;
+    s_rec_last_rc = 0;
+    s_rec_elapsed_ms = 0u;
+    s_rec_bytes = 0u;
+    return 0;
+}
+
+int BoardRec_Stop(void)
+{
+    if (s_rec_active)
+    {
+        s_rec_bytes = s_rec_elapsed_ms * 88u;   /* 44.1 kHz / 16 bit 单声道的近似字节数 */
+        s_rec_active = 0;
+    }
+    return 0;
+}
+
+int BoardRec_Active(void) { return s_rec_active; }
+int BoardRec_Pending(void) { return s_rec_pending; }
+
+uint32_t BoardRec_ElapsedMs(void)
+{
+    if (s_rec_active)
+        s_rec_elapsed_ms += 50u;
+    return s_rec_elapsed_ms;
+}
+
+uint32_t BoardRec_Bytes(void) { return s_rec_bytes; }
+const char* BoardRec_Name(void) { return s_rec_active || s_rec_bytes != 0u ? s_rec_name : ""; }
 const char* BoardRec_StatusText(void) { return ""; }
-int BoardRec_LastRc(void) { return 0; }
+int BoardRec_LastRc(void) { return s_rec_last_rc; }
 int BoardRec_Scan(void) { return 0; }
 int BoardRec_Level(void) { return 0; }
 int BoardRec_MicOk(void) { return 0; }

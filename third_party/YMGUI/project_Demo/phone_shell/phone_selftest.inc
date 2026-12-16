@@ -161,7 +161,9 @@ static void selftest(void)
 	step_time(320);
 	click_at(196, 80);
 	step_time(450);
-	click_at(160, 410);
+	/* 「置顶笔记」按钮在拆分后的右半（view 局部 164..302）：中心 (233,409)。
+	 * 旧坐标 (160,410) 落在「保存到卡 / 置顶笔记」之间的 8px 空隙上。 */
+	click_at(233, 409);
 	CHECK(current_app == NOTES && ((int)PhoneApps_Inspect(NOTES, "note_pinned", 0)), "pin sample note");
 	click_at(160, 464);
 	step_time(320);
@@ -265,7 +267,9 @@ static void selftest(void)
 	click_at(196, 290);
 	step_time(450);
 	CHECK(scene == APP && current_app == GALLERY, "open gallery");
-	click_at(160, 427);
+	/* 「下一张」在底栏左键（view 局部 18,373,88,34）→ 屏幕中心 (62,426)。
+	 * 旧坐标 (160,427) 是中间「删除」键，点了不会切图。 */
+	click_at(62, 426);
 	step_time(400);
 	CHECK(((int)PhoneApps_Inspect(GALLERY, "gallery_index", 0)) == 1, "next landscape");
 	click_at(160, 464);
@@ -286,30 +290,93 @@ static void selftest(void)
 		GYOBJ sw_ribbon    = (GYOBJ)PhoneApps_Inspect(SETTINGS, "ribbon_switch", 0);
 		GYOBJ slider       = (GYOBJ)PhoneApps_Inspect(SETTINGS, "brightness_slider", 0);
 		GYOBJ pwr          = (GYOBJ)PhoneApps_Inspect(SETTINGS, "power_button", 0);
+		GYOBJ sv           = (GYOBJ)PhoneApps_Inspect(SETTINGS, "scroll_view", 0);
 		GYrect r;
 
-		/* 壁纸开关 */
+		/* 壁纸开关（第 1 张可见卡片，scroll_y=0 时在视口内） */
 		YMGUI_Obj_GetAbsArea(sw_wallpaper, &r);
 		click_at(r.x + r.w / 2, r.y + r.h / 2);
 		CHECK(theme_alt && YMGUI_Switch_GetOn(sw_wallpaper), "wallpaper switch");
 
-		/* 无线开关 */
+		/* 无线开关（2026-10-10 起是"真命令 + $RD 回流"，不再是本地开关）：
+		 * 点一下 → 发 $?RADIO,WIFI,ON/OFF（g_cmd_tx 增加）且开关先跟手；
+		 * 对端 $RD 回流后由 app_tick 按 g_net_radio_wifi 对齐。 */
+		unsigned tx_wifi0 = g_cmd_tx;
 		YMGUI_Obj_GetAbsArea(sw_wifi, &r);
 		click_at(r.x + r.w / 2, r.y + r.h / 2);
-		CHECK(!YMGUI_Switch_GetOn(sw_wifi), "native wifi switch");
+		CHECK(g_cmd_tx > tx_wifi0, "native wifi switch issues $?RADIO command");
+		g_net_radio_wifi = 1;
+		g_net_rd_pkts++;
+		step_time(60);
+		CHECK(YMGUI_Switch_GetOn(sw_wifi), "native wifi switch follows $RD on");
+		unsigned tx_wifi1 = g_cmd_tx;
+		click_at(r.x + r.w / 2, r.y + r.h / 2);
+		CHECK(g_cmd_tx > tx_wifi1, "wifi switch off issues command");
+		g_net_radio_wifi = 0;
+		g_net_rd_pkts++;
+		step_time(60);
+		CHECK(!YMGUI_Switch_GetOn(sw_wifi), "native wifi switch follows $RD off");
 
-		/* 亮度滑杆：横向拖到中段。原坐标 (275,293) 是 brightness 卡的旧位置。 */
+		/* ---- 滚动容器自检 ----
+		 * 内容总高来自 settings.c 的 g_diag_scroll_content（当前 559），视口高从
+		 * 对象取（356）—— 不要写死 491-356：那是加"语言/半透明"等卡片之前的旧值。
+		 * ⚠ 拖动起点别选在输入框上：x=6 是卡片圆角外空白，避免触发焦点+弹键盘。 */
+		{
+			extern volatile int32_t g_diag_scroll_content;
+			int32_t maxs = 0;
+			CHECK(sv != NULL, "settings scroll view exists");
+			if (sv != NULL)
+			{
+				maxs = (int32_t)g_diag_scroll_content - (int32_t)sv->area.h;
+			}
+			CHECK(maxs > 0, "settings content exceeds viewport");
+			/* 拖动滚动：从视口中部往上拖，scroll_y 应增大 */
+			drag_pointer(160, 250, 0, -120);
+			step_time(50);
+			CHECK(sv->scroll_y > 0, "drag up scrolls content down");
+			/* 滚到底应恰好停在 maxs（clamp 生效，不许越界） */
+			sv->scroll_y = (GYcoord)(maxs + 500);
+			step_time(50);
+			drag_pointer(160, 250, 0, -400);
+			step_time(50);
+			CHECK(sv->scroll_y == maxs, "scroll clamps at content bottom");
+			/* 反向拖回顶部 */
+			drag_pointer(160, 150, 0, 500);
+			step_time(50);
+			CHECK(sv->scroll_y == 0, "scroll clamps at top");
+
+			/* 滚到底，让半透明/亮度/关机这些下半页控件进入视口。
+			 * ⚠ 起点用 x=6（卡片圆角外的空白）：160 会落在设备名输入框上，
+			 *   触发焦点 + 弹键盘，把下半屏全盖住，后面断言全废。 */
+			drag_pointer(6, 380, 0, -260);
+			step_time(50);
+			CHECK(sv->scroll_y == maxs, "scroll to bottom reveals lower cards");
+			YMGUI_Obj_GetAbsArea(pwr, &r);
+			CHECK(r.y >= 92 && r.y + r.h <= 448,
+				  "power button reachable after scrolling to bottom");
+		}
+
+		/* 亮度滑杆（滚到底后才在视口内）：横向拖到左侧，值应变小。
+		 * 旧断言只看 < 65，默认值 50 本来就满足 —— 必须先确认它真的被拖动了。 */
 		YMGUI_Obj_GetAbsArea(slider, &r);
-		drag_pointer(r.x + r.w - 10, r.y + r.h / 2, -110, 0);
-		CHECK(YMGUI_Slider_GetValue(slider) < 65, "display brightness");
+		{
+			int32_t before = YMGUI_Slider_GetValue(slider);
+			/* 从滑杆中部往左拖：右端按下会先把值顶到接近 100，回落值不一定小于 before */
+			drag_pointer(r.x + r.w / 2, r.y + r.h / 2, -110, 0);
+			CHECK(YMGUI_Slider_GetValue(slider) < before && YMGUI_Slider_GetValue(slider) < 65,
+				  "display brightness");
+		}
 		YMGUI_Slider_SetValue(slider, 100);
 
-		/* 半透明开关：拨一次应当翻转 g_ribbon_translucent。
+		/* 半透明开关（内容 y=337，视口只有 356 高 ⇒ 必须滚到底才点得到；
+		 * 之前没滚时开关中心在 y≈453，落在底部导航栏上会点成「最近任务」）：
+		 * 拨一次应当翻转 g_ribbon_translucent。
 		 * ★ 这里同时验证"开关语义 = 取反"这个易错点：
 		 *   开关从 On 变 Off 时，PhoneHost_GetRibbonTranslucent() 应变成 1。 */
 		{
 			int before = PhoneHost_GetRibbonTranslucent();
 			YMGUI_Obj_GetAbsArea(sw_ribbon, &r);
+			CHECK(r.y >= 92 && r.y + r.h <= 448, "ribbon switch in viewport");
 			click_at(r.x + r.w / 2, r.y + r.h / 2);
 			CHECK(PhoneHost_GetRibbonTranslucent() != before,
 				  "ribbon switch toggles translucent state");
@@ -317,45 +384,6 @@ static void selftest(void)
 			click_at(r.x + r.w / 2, r.y + r.h / 2);
 			CHECK(PhoneHost_GetRibbonTranslucent() == before,
 				  "ribbon switch toggles back");
-		}
-
-		/* ---- 滚动容器自检（2026-10-04 新增）----
-		 *
-		 * 【为什么必须先滚到底再点关机】设置页改成滚动后，关机按钮的内容
-		 *   坐标 y=451，而视口只有 SCROLL_VIEW_H = 412-56 = 356 高
-		 *   （绝对 36+56=92 .. 448）⇒ 不滚动时它的绝对 y = 92+451 = 543，
-		 *   落在屏幕（480 高）之外，click_at 那个坐标点不到任何东西。
-		 *   这也正是 hitRec 忽略 ClipChildren 时最隐蔽的表现。
-		 *
-		 * ⚠ 拖动起点别选在输入框上（内容 y=407 ⇒ 滚到底后 abs 364..412）：
-		 *   按下去会给它焦点、弹出软键盘盖住整个下半屏，后续断言全废。 */
-	{
-		GYOBJ sv = (GYOBJ)PhoneApps_Inspect(SETTINGS, "scroll_view", 0);
-		int32_t maxs = 491 - 356;      /* 内容总高 - 视口高，见 settings.c */
-		CHECK(sv != NULL, "settings scroll view exists");
-		/* 拖动滚动：从视口中部往上拖，scroll_y 应增大 */
-		drag_pointer(160, 250, 0, -120);
-		step_time(50);
-		CHECK(sv != NULL && sv->scroll_y > 0, "drag up scrolls content down");
-		/* 滚到底应恰好停在 maxs（clamp 生效，不许越界） */
-		sv->scroll_y = maxs + 500;
-		step_time(50);
-		drag_pointer(160, 250, 0, -400);
-		step_time(50);
-		CHECK(sv->scroll_y == maxs, "scroll clamps at content bottom");
-		/* 反向拖回顶部 */
-		drag_pointer(160, 150, 0, 500);
-		step_time(50);
-		CHECK(sv->scroll_y == 0, "scroll clamps at top");
-
-		/* 滚到底，让关机按钮进入视口。
-		 * ⚠ 起点用 x=6（卡片圆角外的空白）：160 会落在设备名输入框上，
-		 *   触发焦点 + 弹键盘，把下半屏全盖住，后面断言全废。 */
-		drag_pointer(6, 380, 0, -200);
-		step_time(50);
-		YMGUI_Obj_GetAbsArea(pwr, &r);
-		CHECK(r.y >= 92 && r.y + r.h <= 448,
-			  "power button reachable after scrolling to bottom");
 		}
 
 		/* 关机按钮（此时已滚到底、按钮在视口内） */
@@ -382,22 +410,36 @@ static void selftest(void)
 	 * 但仍按对象位置点，避免以后改 sheet 布局时静默失效。 */
 	{
 		GYOBJ sheet = power_dialog->child_head;
-		GYOBJ b_cancel = sheet->child_head;
-		GYOBJ b_off = b_cancel ? b_cancel->sibling : NULL;
+		/* sheet 的子对象先是两行标题 label，再是「取消」「关机」两个按钮 ——
+		 * 不能直接取 child_head / sibling（那是 label）。这两个按钮是 PhoneUI_button
+		 * 造的 Base 类型对象（type 不是 GY_OBJ_Button），靠 event_cb 非空区分 label。 */
+		GYOBJ b_cancel = NULL, b_off = NULL;
+		for (GYOBJ ch = sheet ? sheet->child_head : NULL; ch; ch = ch->sibling)
+		{
+			if (ch->event_cb == NULL)
+				continue;
+			if (b_cancel == NULL || ch->area.x < b_cancel->area.x)
+				b_cancel = ch;
+			if (b_off == NULL || ch->area.x > b_off->area.x)
+				b_off = ch;
+		}
 		GYOBJ pwr = (GYOBJ)PhoneApps_Inspect(SETTINGS, "power_button", 0);
 		GYrect r, br;
 		CHECK(b_cancel != NULL && b_off != NULL, "power sheet has two buttons");
-		YMGUI_Obj_GetAbsArea(b_cancel, &br);
-		click_at(br.x + br.w / 2, br.y + br.h / 2);
-		step_time(300);
-		CHECK(power_dialog->state & GY_STATE_Hidden, "cancel power");
-		/* 再开一次，这次点"关机"（取消按钮的下一个兄弟） */
-		YMGUI_Obj_GetAbsArea(pwr, &r);
-		click_at(r.x + r.w / 2, r.y + r.h / 2);
-		step_time(300);
-		CHECK(!(power_dialog->state & GY_STATE_Hidden), "reopen power sheet");
-		YMGUI_Obj_GetAbsArea(b_off, &br);
-		click_at(br.x + br.w / 2, br.y + br.h / 2);
+		if (b_cancel != NULL && b_off != NULL)
+		{
+			YMGUI_Obj_GetAbsArea(b_cancel, &br);
+			click_at(br.x + br.w / 2, br.y + br.h / 2);
+			step_time(300);
+			CHECK(power_dialog->state & GY_STATE_Hidden, "cancel power");
+			/* 再开一次，这次点"关机"（右侧那个按钮） */
+			YMGUI_Obj_GetAbsArea(pwr, &r);
+			click_at(r.x + r.w / 2, r.y + r.h / 2);
+			step_time(300);
+			CHECK(!(power_dialog->state & GY_STATE_Hidden), "reopen power sheet");
+			YMGUI_Obj_GetAbsArea(b_off, &br);
+			click_at(br.x + br.w / 2, br.y + br.h / 2);
+		}
 	}
 	step_time(900);
 	CHECK(scene == OFF, "shutdown");
@@ -700,11 +742,13 @@ static void selftest(void)
 	CHECK(strstr(((PhoneText*)((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_status", 0))->user_data)->value, "已模拟"), "message simulation reports no network send");
 	open_app(RECORDER);
 	step_time(450);
-	click_at(160, 407);
+	/* 录音键拆成并排两键后的左侧「开始/停止录音」按钮中心：(86,409)。
+	 * 旧坐标 (160,407) 落在「录音 / 试听」两键之间 8px 空隙上，点了没反应。 */
+	click_at(86, 409);
 	step_time(1100);
-	click_at(160, 407);
+	click_at(86, 409);
 	CHECK(!((int)PhoneApps_Inspect(RECORDER, "recording", 0)) && ((int)PhoneApps_Inspect(RECORDER, "record_ms", 0)) >= 1000 && ((int)PhoneApps_Inspect(RECORDER, "recording_count", 0)) == 1, "recording state simulation starts and stops");
-	click_at(160, 407);
+	click_at(86, 409);
 	open_recent();
 	step_time(350);
 	clear_recent();
@@ -716,10 +760,15 @@ static void selftest(void)
 	CHECK(((int)PhoneApps_Inspect(FILES, "file_folder", 0)) == 2, "virtual file folder opens");
 	click_at(65, 464);
 	CHECK(scene == APP && current_app == FILES && ((int)PhoneApps_Inspect(FILES, "file_folder", 0)) == -1, "file back returns to parent folder");
+	/* 文件管理 →「照片」分类：点一张卡（宿主桩虚拟 1 张 demo.bmp）走"选中 + 排队导入"。
+	 * 旧断言 `current_app == GALLERY` 是早期虚拟目录直接跳相册的旧行为；现在卡片点击
+	 * 由 files 自己在 app_tick 里调 BoardPic_Import 导入图库，不切 App。 */
 	click_at(160, 155);
+	CHECK(((int)PhoneApps_Inspect(FILES, "file_folder", 0)) == 0, "photo folder opens");
 	click_at(160, 155);
 	step_time(450);
-	CHECK(current_app == GALLERY, "virtual photo links to album");
+	CHECK(current_app == FILES && ((int)PhoneApps_Inspect(FILES, "pic_sel", 0)) == 0,
+		  "photo card selects and queues import");
 	open_app(GYROSCOPE);
 	step_time(450);
 	drag_pointer(160, 211, 45, -20);

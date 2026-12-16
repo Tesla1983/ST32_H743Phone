@@ -223,7 +223,7 @@ if (!img->use_key) {
 | 文件 | 改动 |
 |---|---|
 | `host_check/host_board_shim.h`（新增） | 宿主声明补丁：`BoardNet_*` 原型（照抄 `uart_link.h`）、5 个诊断全局量（`g_cmd_tx/g_net_rd_pkts/g_net_radio_wifi/g_net_radio_bt/g_diag_ime_visible`）、`PhoneIME_RegisterSelfAvoiding`；`build_host.sh` 用 `-include` 强制引入 |
-| `host_check/host_board_stub.c`（新增） | 板级桩实现：无 ESP32 链路（时间 `--:--` / `未同步` / `等待天气` / WiFi 未知 `-1`）、空 TF 卡（图库/照片/笔记/音乐/录音 0 条）、系统无对端；`BoardScreen_FrameScratch` 返回静态 320×480 整帧（宿主抓屏同样走块平均）；无线电开关按 `$RD` 契约（`SetWifi/SetBt` 令 `g_cmd_tx++`，`Radio*On` 未回流返回 `-1`） |
+| `host_check/host_board_stub.c`（新增） | 板级桩实现：无 ESP32 链路（时间 `--:--` / `未同步` / `等待天气` / WiFi 未知 `-1`）、系统无对端、笔记/录音列表 0 条；虚拟数据 1 张照片（`demo.bmp`）+ 1 首音乐（`demo.wav`，含播放/暂停/seek 状态）+ 1 段录音虚拟会话（`--selftest` 可走通播放/导入/录音 UI 状态机）；`BoardScreen_FrameScratch` 返回静态 320×480 整帧（宿主抓屏同样走块平均）；无线电开关按 `$RD` 契约（`SetWifi/SetBt` 令 `g_cmd_tx++`，`Radio*On` 未回流返回 `-1`） |
 | `host_check/build_host.sh` | 加 `-include host_board_shim.h`、补 `phone_lang.c`、链 `host_board_stub.c` |
 | `host_check/ui_scripts/{home,pages,interact}.scr`（新增） | 三套脚本从被 `.gitignore` 忽略的 `out/` 移入可跟踪目录（原文件在 out/ 里不入库） |
 | `host_check/run_host_ui.sh`（新增） | 一键：构建宿主 → 跑三套脚本 → 输出 13 张 320×480 raw565 + PNG（`host_check/out/current/<suite>/`）并打印 sha256 |
@@ -232,15 +232,23 @@ if (!img->use_key) {
 - `bash host_check/build_host.sh` → **rc=0**，`host_check/build/phone_host.exe`（1.84 MB）生成；
 - `bash host_check/run_host_ui.sh` → **13/13 张 raw565**全部产出（320×480，307,200 B/张）；连续两次运行逐字节相同（确定性）；关键哈希：
   - `120_home` `d6051c16…`、`230_page2` `39ca28d2…`、`360_page3` `46c5a37e…`
-  - `240_app_view`（音乐）`7aaccb1c…`、`400_recents` `c803741b…`
+  - `240_app_view`（音乐）`ca363548…`、`400_recents` `3e9710f4…`
 - **与板端整帧逐字节对拍**（烧录 `a1ecbdc` 固件，SWD 读 `_frame_buf` 整帧 320×480）：
   | 状态 | 宿主 vs 板端差异 |
   |---|---|
   | 桌面第 1 页（`120_home`） | **0 / 153600 像素** |
   | 桌面第 2 页（`230_page2`） | **0 / 153600 像素** |
   | 桌面第 3 页（`360_page3`） | **0 / 153600 像素** |
-  | 音乐 App 播放页（`240_app_view`） | 1955 px，仅曲名文字区 (53..268, 269..312)：板上 TF 有 `TOKYOHOT.WAV`、宿主桩空卡显示「（无曲目）」，其余逐字节相同 ⇒ 数据差异非渲染差异 |
+  | 音乐 App 播放页（`240_app_view`） | 2136 px，仅曲名一行 (53..268, 268..287)：板上 TF 有 `TOKYOHOT.WAV`、宿主虚拟曲目叫 `demo.wav`，其余（含「1/1 · 已暂停」状态行）逐字节相同 ⇒ 数据差异非渲染差异 |
   - ⚠ 桌面直接对拍时先统一 ribbon 状态：板端 `g_ribbon_translucent=0`（配置被存成了不透明），宿主默认 `1`（半透明，出厂默认）；差集恰为 y=239..447 的 ribbon 混合区。把板上该运行时变量置 1 后 0 差异（未落盘）。
-- **`--selftest`**：可运行，但仍有 23 条断言失败 —— 均为既有漂移，与本次宿主桩无关（例：笔记「置顶」/相册「下一张」按钮坐标在 UI 拆分后未同步、音乐自检依赖卡上曲目、Wi-Fi 开关改 `$RD` 回流后旧断言仍要求同步翻转）；留待后续更新自检。
+- **`--selftest`**：**`phone_shell selftest: OK`（0 失败，rc=0，203 处 CHECK 全过）**。本轮更新（均为断言/宿主桩适配，不改板级逻辑）：
+  1. 笔记「置顶笔记」（拆成左右两键后中心 233,409；旧 160,410 落在 8px 空隙）；
+  2. 录音「开始/停止」（拆成录音/试听两键后中心 86,409；旧 160,407 落在空隙）；
+  3. 相册「下一张」（底栏三键后中心 62,426；旧 160,427 落在中间「删除」）；
+  4. 设置页 WiFi 开关改按新契约断言：点击发 `$?RADIO`（`g_cmd_tx` 增长）+ 模拟 `$RD` 回流后开关跟随（`g_net_rd_pkts++` / `g_net_radio_wifi` 拉 0/1）；
+  5. 设置页下半部卡片（半透明/亮度/关机）需先滚到底：滚动自检 `maxs` 改用 `g_diag_scroll_content - 视口高`（203，原写死 135 已过期），滚动后再点，避免半透明开关在 y≈453 落到导航栏「最近任务」；亮度断言要求拖动前后真的变化；
+  6. 关机面板按钮按 `event_cb` 非空定位左右两键（sheet 前两个子对象是标题 label，原 `child_head/sibling` 取错导致点到 label）；
+  7. 音乐/照片/录音宿主桩补最小虚拟数据与会话（详见上表），让播放、照片选中+排队导入、录音起停状态机在宿主上可回归；照片断言改为当前契约（选中卡片并排队导入，不再直接跳相册 App）。
+  - 固件重建后 **text 1,690,804 / bin `8c0fd4aa…` / elf `46bf19a5…` 与改前逐字节相同**（selftest 不进固件；已实跑 `cmake --build build --target ymgui-bin` 复核）。
 - 固件二进制**未改**（只动 `host_check/` 与本文档），参考哈希不变：bin `8c0fd4aa…` / elf `46bf19a5…`，闸门 2/2 PASS。
 
