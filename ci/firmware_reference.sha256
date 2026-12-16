@@ -2398,9 +2398,19 @@
 # ee9dd79171db007f255b9790a88943f8c013385dcb7b6f5eacf5c536ca45626d  ymgui-h743.bin
 # 0f4b3ca0e36913c30858b9de1c82b7b2cd415ddd8799959d9620fb8de528b7f1  ymgui-h743.elf
 #
+# ================================================================ 上一基准（2026-12-16 宿主桩/自检更新，已归档）
+# 8c0fd4aa8cb44bd1719ce06f128ac01cf6408e0ddc6a2e4571cdab97ddaf8285  ymgui-h743.bin
+# 46bf19a590d5f93cbeec4e9fb2bb95271eb9e1f5bb39e3df012f12dd5557c987  ymgui-h743.elf
+#
 # ================================================================ 当前激活基线（唯一参与 CI 可复现性比对）
 # ⚠ 更新基线规则：新增基线时，请把**上方所有旧哈希行注释掉**（不要留为激活行），本文件只应
 #   有下面这 2 行处于激活态（非注释）。脚本 ci/check_firmware_hash.py 会比对文件里全部非注释
 #   行，残留的激活旧哈希会导致闸门误报失败。历史基线保留在上方注释块内即可。
-8c0fd4aa8cb44bd1719ce06f128ac01cf6408e0ddc6a2e4571cdab97ddaf8285  ymgui-h743.bin
-46bf19a590d5f93cbeec4e9fb2bb95271eb9e1f5bb39e3df012f12dd5557c987  ymgui-h743.elf
+# 【2026-12-16 文件管理根页改网格】
+# 5 个分类从 5 行列表改为 3 列×2 行网格（第二行 2 格居中）：图标放大 1.2×、名称居中于图标下方；
+# 复用原 5 个 file_rows 与 file_open（root_order 映射不变），蓝牙页恢复旧行布局；
+# 宿主 --selftest 0/0；A2 0/0、g_fault=0；files_grid_root.png / files_grid_bt.png 目视通过；
+# 照片页与返回后的根页截图均与改前逐字节同。宿主 UI 13 张哈希不变。
+# 【尺寸】text 1,690,804 → 1,691,484（+680 B）；data/bss 不变；FLASH 1,695,980 B（80.87%）。
+be50b3d463dfdc83e749a3672bd0e46238b1c5679c8179c85d07d1851f935331  ymgui-h743.bin
+fa6640580456283f66c271946ef97894cd020a5ae5057e73a849bb3d0b48866a  ymgui-h743.elf

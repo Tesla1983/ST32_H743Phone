@@ -756,16 +756,19 @@ static void selftest(void)
 	CHECK(!((int)PhoneApps_Inspect(RECORDER, "recording", 0)) && !((int)PhoneApps_Inspect(PHONE, "call_active", 0)) && !recent_total, "clear stops simulated background activity");
 	open_app(FILES);
 	step_time(450);
-	click_at(160, 253);
+	/* 根页已改网格：3 列居中，格宽 88、行高 80、行距 10。
+	 * 笔记 = 第二行左格中心 (111,222)；照片 = 第一行左格中心 (62,132)。 */
+	click_at(111, 222);
 	CHECK(((int)PhoneApps_Inspect(FILES, "file_folder", 0)) == 2, "virtual file folder opens");
 	click_at(65, 464);
 	CHECK(scene == APP && current_app == FILES && ((int)PhoneApps_Inspect(FILES, "file_folder", 0)) == -1, "file back returns to parent folder");
 	/* 文件管理 →「照片」分类：点一张卡（宿主桩虚拟 1 张 demo.bmp）走"选中 + 排队导入"。
 	 * 旧断言 `current_app == GALLERY` 是早期虚拟目录直接跳相册的旧行为；现在卡片点击
 	 * 由 files 自己在 app_tick 里调 BoardPic_Import 导入图库，不切 App。 */
-	click_at(160, 155);
+	click_at(62, 132);
 	CHECK(((int)PhoneApps_Inspect(FILES, "file_folder", 0)) == 0, "photo folder opens");
-	click_at(160, 155);
+	/* 照片列表卡片从绝对 y=124 起，第 0 张中心约 (160,145) */
+	click_at(160, 145);
 	step_time(450);
 	CHECK(current_app == FILES && ((int)PhoneApps_Inspect(FILES, "pic_sel", 0)) == 0,
 		  "photo card selects and queues import");

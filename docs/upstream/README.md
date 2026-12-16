@@ -252,3 +252,20 @@ if (!img->use_key) {
   - 固件重建后 **text 1,690,804 / bin `8c0fd4aa…` / elf `46bf19a5…` 与改前逐字节相同**（selftest 不进固件；已实跑 `cmake --build build --target ymgui-bin` 复核）。
 - 固件二进制**未改**（只动 `host_check/` 与本文档），参考哈希不变：bin `8c0fd4aa…` / elf `46bf19a5…`，闸门 2/2 PASS。
 
+---
+
+## 十一、文件管理根页改网格展示（2026-12-16）
+
+**改动**（仅 `apps/files.c`，审核稿见本轮渲染预览）：根页 5 个分类从「5 行左图标右文字」改为 **3 列 × 2 行网格**（第二行 2 格居中）：
+- 复用原 5 个 `file_rows` 对象与 `file_open` 回调，显示序号 `i` 不变、分类 id 仍由 `root_order[i]` 映射 —— 打开/返回/排序逻辑与文件夹名称零改动；
+- 新增 `folder_grid_layout()`：按父容器宽现算列数（宽 ≥270 取 3 列，否则 2 列）、格宽 `(内容宽−间距×(列数−1))/列数`；格高 80、列/行距 10，网格区 92..262，说明区仍在 294；
+- 新增 `folder_grid_draw()` / `folder_icon_scaled()`：黄色文件夹图标放大 1.2×（30×28 → 36×34），名称 12 px 居中在图标正下方，按下态暖黄高亮；
+- 蓝牙接收页仍复用同一批按钮：`file_rows_restore_list_layout()` 在离开根页时恢复原来的行几何与 `file_row_draw`，副页不受影响。
+
+**验证**：
+- 宿主 `--selftest` 仍 **rc=0 / 0 失败**（同步更新文件页点击坐标：笔记格 111,222；照片格 62,132；照片卡片 160,145）；
+- 板级构建通过：text 1,690,804 → **1,691,484（+680 B）**，data/bss 不变；FLASH **1,695,980 B（80.87%）**；
+- 上板截图：`build/files_grid_root.png`（网格页，图标/名称对齐、第二行居中）、`build/files_grid_photos.png`（照片页与改前 `ph_fixed2.png` **逐字节相同**）、`build/files_grid_bt.png`（蓝牙页旧行布局恢复）、`build/files_grid_final.png`（返回后根页与首张**逐字节相同**）；点击「照片」「蓝牙接收」与返回均正常；
+- A2 复测 `g_ramp_mismatch=0` / `g_gram_mismatch=0`，`g_fault=0`、`g_shell_rc=0`；宿主 UI 13 张 raw565 哈希与本版前一致；
+- 参考哈希更新为 bin `be50b3d4…` / elf `fa664058…`，闸门 2/2 PASS。
+

@@ -250,6 +250,96 @@ static void file_row_draw(GYOBJ obj, GYSURFACE surface, const GYrect* area)
 	}
 }
 
+/* ===================== 根页：文件夹网格（2026-12-16）=====================
+ * 五个分类按 3 列 × 2 行网格排列，图标放大、名称在图标正下方居中；
+ * 仍复用原来的 5 个 file_rows 对象与 file_open 回调：显示序号 i 不变，
+ * 分类 id 仍由 root_order[i] 决定（打开/返回/排序逻辑零改动）。
+ * 列数与格宽按父容器宽度现算，不在布局里写死。 */
+#define GRID_MARGIN_X 18
+#define GRID_GAP      10
+#define GRID_CELL_H   80
+#define GRID_TOP      92
+
+/* 与 PhoneUI_icon_draw(ICON_FILES) 同款黄色文件夹，按 scale_x100 整体缩放 */
+static void folder_icon_scaled(GYSURFACE surface, int cx, int cy, int scale_x100)
+{
+	GYcolor back  = RGB(233, 174, 56);
+	GYcolor front = RGB(253, 212, 96);
+	GYrect  tab, body, flap;
+
+#define GS(v) (((v) * scale_x100) / 100)
+	tab  = (GYrect){(GYcoord)(cx + GS(-15)), (GYcoord)(cy + GS(-13)), GS(14), GS(7)};
+	body = (GYrect){(GYcoord)(cx + GS(-15)), (GYcoord)(cy + GS(-7)),  GS(30), GS(20)};
+	flap = (GYrect){(GYcoord)(cx + GS(-13)), (GYcoord)(cy + GS(-3)),  GS(26), GS(15)};
+#undef GS
+	PhoneUI_rounded(surface, &tab,  back,  2, GY_OPA_COVER);
+	PhoneUI_rounded(surface, &body, back,  2, GY_OPA_COVER);
+	PhoneUI_rounded(surface, &flap, front, 2, GY_OPA_COVER);
+}
+
+static void folder_grid_draw(GYOBJ obj, GYSURFACE surface, const GYrect* area)
+{
+	PhoneButton* b = (PhoneButton*)obj->user_data;
+	int pressed = (obj->state & GY_STATE_Pressed) != 0;
+
+	PhoneUI_rounded(surface, area,
+		pressed ? RGB(214, 168, 74) : RGB(239, 240, 245), 12, GY_OPA_COVER);
+	if (b != NULL && b->icon == ICON_FILES)
+	{
+		int scale = (area->w >= 84) ? 120 : 100;
+		folder_icon_scaled(surface, area->x + area->w / 2, area->y + 30, scale);
+	}
+	if (b != NULL)
+	{
+		PhoneUI_draw_text(surface, b->value, RGB(33, 40, 57), 0,
+						  area->x + area->w / 2, area->y + 54);
+	}
+}
+
+static void folder_grid_layout(void)
+{
+	GYOBJ first = state.file_rows[0];
+	int parent_w = (first != NULL && first->parent != NULL) ? first->parent->area.w : W;
+	int content_w = parent_w - GRID_MARGIN_X * 2;
+	int cols = (content_w >= 270) ? 3 : 2;
+	int cell_w = (content_w - GRID_GAP * (cols - 1)) / cols;
+	int rows = (FOLDER_ROWS + cols - 1) / cols;
+
+	for (int i = 0; i < FOLDER_ROWS; ++i)
+	{
+		int r = i / cols, c = i % cols;
+		int row_n = (r == rows - 1) ? (FOLDER_ROWS - r * cols) : cols;
+		int row_w = cell_w * row_n + GRID_GAP * (row_n - 1);
+		int x = GRID_MARGIN_X + (content_w - row_w) / 2 + c * (cell_w + GRID_GAP);
+		int y = GRID_TOP + r * (GRID_CELL_H + GRID_GAP);
+		GYOBJ o = state.file_rows[i];
+
+		if (o == NULL) continue;
+		YMGUI_Obj_SetPos(o, (GYcoord)x, (GYcoord)y);
+		o->area.w = (GYcoord)cell_w;
+		o->area.h = GRID_CELL_H;
+		o->draw_cb = folder_grid_draw;
+		o->bg_color = RGB(239, 240, 245);
+		YMGUI_Obj_Invalidate(o);
+	}
+}
+
+/* 离开根页（蓝牙接收那一页仍复用 file_rows）时恢复原来的行布局 */
+static void file_rows_restore_list_layout(void)
+{
+	for (int i = 0; i < FOLDER_ROWS; ++i)
+	{
+		GYOBJ o = state.file_rows[i];
+		if (o == NULL) continue;
+		YMGUI_Obj_SetPos(o, 24, (GYcoord)(92 + i * 40));
+		o->area.w = 272;
+		o->area.h = 36;
+		o->draw_cb = file_row_draw;
+		o->bg_color = RGB(160, 143, 105);
+		YMGUI_Obj_Invalidate(o);
+	}
+}
+
 /* （照片/笔记列表已改为连续滑动，旧"翻页 + 行号→全局下标"模型废弃）*/
 
 /* 照片 / 笔记 两个分类共用的列表刷新（2026-10-18）：
@@ -346,13 +436,14 @@ static void file_refresh(void)
 		}
 		/* 操作栏只属于"文件列表页"，分类页不显示 */
 		YMGUI_Obj_SetHidden(state.file_bar, 1);
-		/* 5 行占 92..288 ⇒ 说明区从 294 起（照片/笔记页是 276，那两页只有列表）*/
+		/* 网格占 92..262 ⇒ 说明区仍在 294（保持文案位置不变） */
 		YMGUI_Obj_SetPos(state.file_preview, 24, 294);
 		YMGUI_TextView_SetText(state.file_preview,
 			"照片 / 音乐 / 笔记 / 录音 都是 TF 卡真实文件；\n"
 			"音乐放 /YMGUI/MUSIC，点一个直接交给音乐播放器；\n"
 			"蓝牙接收走手机--ESP32--本板。");
 		YMGUI_Obj_SetHidden(state.file_preview, 0);
+		folder_grid_layout();
 		return;
 	}
 
@@ -367,6 +458,8 @@ static void file_refresh(void)
 	if (state.file_folder == 3)          /* ---- 蓝牙接收 ---- */
 	{
 		/* 这一页的 4 行是"开始接收/说明文字"，不是文件条目 ⇒ 不放图标、不显示翻页删除 */
+		/* 蓝牙页复用 file_rows：先把网格几何/绘制恢复成原来的行样式 */
+		file_rows_restore_list_layout();
 		for (int i = 0; i < FOLDER_ROWS; ++i)
 			PhoneUI_button_icon(state.file_rows[i], ICON_NONE);
 		YMGUI_Obj_SetHidden(state.file_rows[4], 1);   /* 第 5 行（音乐）只属于根页 */
