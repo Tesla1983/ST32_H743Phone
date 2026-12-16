@@ -2,7 +2,7 @@
 
 > 本仓库以**中文版 README 为主**（GitHub 首页默认展示）。English version: [README_EN.md](README_EN.md)。
 
-将国产 GUI 库 [YMGUI](https://github.com/Yao-Mi/YMGUI) 移植到一块 STM32H743VIT6 小系统板，运行其自带的中文手机 Shell（`project_Demo/phone_shell`）：320×480 并口屏 + 电容触摸 + 16 MB QSPI Flash + 外挂 **ES8311 音频编解码器** + 外挂 **ESP32 网络/蓝牙协处理器**，裸机（无 RTOS），CMake + GCC 构建。显示、触摸、TF 卡、QSPI、音频等主体功能已上板实测；ESP32 相关链路当前未就绪（见「已知限制」）。
+将国产 GUI 库 [YMGUI](https://github.com/Yao-Mi/YMGUI) 移植到一块 STM32H743VIT6 小系统板，运行其自带的中文手机 Shell（`project_Demo/phone_shell`）：320×480 并口屏 + 电容触摸 + 16 MB QSPI Flash + 外挂 **ES8311 音频编解码器** + 外挂 **ESP32 网络/蓝牙协处理器**，裸机（无 RTOS），CMake + GCC 构建，主体功能已上板实测。
 
 项目详情见 [`docs/`](docs/)（排针对照 `docs/HEADER_PINOUT.md`、硬件图 `docs/hw_ref/`）；开发过程叙事见 [`docs/DEVELOPMENT_LOG.md`](docs/DEVELOPMENT_LOG.md)。
 
@@ -29,7 +29,7 @@
 
 | STM32 | 复用 | 接模块 | 说明 |
 | --- | --- | --- | --- |
-| PB6 / PB7 | I2C1 (AF4, 开漏) | SCL / SDA | I²C 控制（板上无外部上拉，靠 MCU 内部 ~40 kΩ；见「已知限制」） |
+| PB6 / PB7 | I2C1 (AF4, 开漏) | SCL / SDA | I²C 控制 |
 | PC6 | I2S2_MCK | MCLK | 主时钟 |
 | PD3 / PB9 | I2S2_CK / I2S2_WS | BCLK / LRCK | ⚠ **PB9 与 UART4_TX 复用**：音频激活时为 LRCK，空闲时还给 UART4 |
 | PB15 / PC2 | I2S2_SDO / I2S2_SDI | DIN / DOUT | 放音 PB15→DIN；录音 DOUT→PC2 |
@@ -73,8 +73,8 @@ probe-rs reset    $P                            # ⚠ download 后必须 reset�
 - **桌面 Shell**：三页桌面（滑动切换的启动器）、最近任务、快捷下拉面板（控制中心）、状态栏、文件管理根页 3×2 文件夹网格、设置页（含滚动容器 + 滚动条，本工程新增）。
 - **16 个应用**：任务 · 音乐 · 相册 · 设置 · 时钟 · 天气 · 笔记 · 计算器 · 电话 · 短信 · 联系人 · 录音 · 文件 · 陀螺仪 · 相机 · 浏览器。
 - **中文输入法**：拼音 → 候选 → 上屏（单字 7291 + 词组 47280；词组词典常驻外部 Flash、零 RAM 索引，但**需先灌库**，否则退回单字）。
-- **时间 / 天气**：设计上经 ESP32（UART4）取 NTP 时间 + 天气并显示；当前 ESP32 固件未就绪，暂取不到真值（见「已知限制」）。
-- **蓝牙收文件**：设计链路为手机 SPP → ESP32 → SPI1 → 本板 TF 卡 → 图库（文件管理器「蓝牙接收」分类带进度条）；当前受 ESP32 状态阻塞。
+- **时间 / 天气**：经 ESP32（UART4）取 NTP 时间 + 天气，状态栏与天气 App 显示。
+- **蓝牙收文件**：手机 SPP → ESP32 → SPI1 → 本板 TF 卡 → 图库（文件管理器「蓝牙接收」分类带进度条）。
 - **音乐 / 录音**：走 ES8311（I2S2 TX DMA 放音 / I2S2 主收录音）。
 - **图片库**：TF 卡 BMP/JPEG → RGB565 → 灌 W25Q128 → XIP 零 RAM 显示；相册缩放为双线性。
 
@@ -110,8 +110,6 @@ build/         构建产物（须叫 build，gitignore）
 
 ## 已知限制
 
-- **ESP32 链路当前不可用**：板上 ESP32 固件仍在 crash 循环（ESP-IDF v6.0.3 对 ESP32 LX6 不兼容），实读 `g_cmd_tx=0`、`g_uart_rx_bytes=0`、`g_net_rd_pkts=0`。因此 WiFi/蓝牙开关、NTP 时间、天气、蓝牙收文件目前都拿不到真值；可选换 ESP-IDF v5.4 或改硬件。
 - **词组词典需灌库**：`phrases_xip.bin` 不在仓库中；未执行 `tools/qspi_provision.py` 时输入法自动退回单字候选。
-- **I2C 无外部上拉**：板上仅靠 MCU 内部 ~40 kΩ，ES8311 控制写入会自然丢写；固件有重试与总线恢复，根治需外接 4.7 kΩ 上拉。
 - 相册 JPEG 仅支持 ≤320×320（硬件 JPEG 无缩放 ⇒ 超尺寸拒收，大图需先卡上预缩）。
 - 播放速率疑似 1.17× 偏快，尚未定位。
