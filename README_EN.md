@@ -37,8 +37,12 @@ Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`
 
 **ESP32 network / Bluetooth coprocessor** (STM32 itself has no wireless; WiFi/BT live on the ESP32)
 
-- **UART4 control/uplink** (921600 8N1, no flow control): `PB9=TX→GPIO22` / `PB8=RX←GPIO1`
-- **SPI1 bulk data** (STM32 master / ESP32 slave): `PA5=SCK` / `PA7=MOSI` / `PB4=MISO` / `PC5=CS(software)` / `PC0=READY←GPIO21`
+| STM32 | Alternate | To ESP32 | Notes |
+| --- | --- | --- | --- |
+| PB9 / PB8 | UART4_TX / UART4_RX | GPIO22 / GPIO1 | Control/uplink, 921600 8N1, no flow control; ⚠ **PB9 is shared with I2S2_WS (LRCK)**, used as LRCK while audio is active |
+| PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | SCK / MOSI / MISO | Bulk data, STM32 master / ESP32 slave |
+| PC5 | GPIO (software CS) | CS | Chip select, software-controlled |
+| PC0 | GPIO (input) | GPIO21 (READY) | ESP32 ready indicator |
 
 The full pin-header map is in [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md).
 

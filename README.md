@@ -37,8 +37,12 @@
 
 **ESP32 网络 / 蓝牙协处理器**（STM32 本身无无线，WiFi/蓝牙都在 ESP32 上）
 
-- **UART4 控制/上行**（921600 8N1，无流控）：`PB9=TX→GPIO22` / `PB8=RX←GPIO1`
-- **SPI1 批量数据**（STM32 主 / ESP32 从）：`PA5=SCK` / `PA7=MOSI` / `PB4=MISO` / `PC5=CS(软件)` / `PC0=READY←GPIO21`
+| STM32 | 复用 | 接 ESP32 | 说明 |
+| --- | --- | --- | --- |
+| PB9 / PB8 | UART4_TX / UART4_RX | GPIO22 / GPIO1 | 控制 / 上行链路，921600 8N1，无流控；⚠ **PB9 与 I2S2_WS(LRCK) 复用**，音频激活时让给 LRCK |
+| PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | SCK / MOSI / MISO | 批量数据，STM32 主 / ESP32 从 |
+| PC5 | GPIO（软件 CS） | CS | 片选，软件控制 |
+| PC0 | GPIO（输入） | GPIO21（READY） | ESP32 就绪指示 |
 
 完整排针对照见 [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md)。
 
