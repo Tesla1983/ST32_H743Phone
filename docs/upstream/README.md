@@ -335,3 +335,20 @@ if (!img->use_key) {
 | 健康 | `g_fault=0`、`g_shell_rc=0`；新参考哈希闸门 2/2 PASS |
 
 **注意事项**：`img_store_poll` 任一返回路径必须先 `qspi_enter_mmap()`；状态字段不要放入 `.bss_img`（NOLOAD，暖复位不清零）；JPEG ISR 里不得再调用 FatFs/QSPI。
+
+---
+
+## 十四、老虎机 RNG 最小固件迁出为独立仓库（2026-12-17）
+
+`firmware/rng_dongle/`（2026-11-02 为老虎机项目加的 STM32H743 RNG 最小固件）已整体迁到仓库外独立仓库 **`E:/ymgui-rng-dongle`**（本地 git 仓库，初始提交 `c5a5b4a`；尚未配置远端）。本仓库随之删除 `firmware/` 全部内容（含用户此前手动删除的 `firmware/backup/SHA256SUMS.txt`）及 `.gitignore` 的 `build-dongle/`、`firmware/backup/*.bin` 两条规则。
+
+| 项 | 内容 |
+|---|---|
+| 迁出文件 | `firmware/rng_dongle/` 原 7 个跟踪文件（README/CMakeLists/main_dongle.c/usart 垫片/ld/flash 脚本/test 脚本） |
+| 一并迁出 | 原共享依赖 `src/rng_service.c/.h`、`src/startup_gcc.s`、`src/stm32h7xx_hal_conf.h`（裁剪为仅 `HAL_RCC_MODULE_ENABLED`） |
+| 新仓库自包含 | `third_party/` 内置编译所需最小子集：CMSIS 8 个头 + `system_stm32h7xx.c`、STM32H7 HAL 5 个头 + legacy 头（共约 3.4 MB）；独立 `cmake/arm-none-eabi.cmake`、`stm32h743_dongle.ld`、`LICENSE.md`、`.gitignore` |
+| 脚本适配 | `tools/flash_dongle.sh`：构建产物 `build/rng_dongle.elf`，`--restore <完整GUI.bin>` 需显式给镜像路径；`tools/test_dongle.py` 文档路径改为 `tools/test_dongle.py` |
+| 等价验证 | 新仓库干净构建产物与原 `build-dongle/` 逐字节相同：`rng_dongle.bin` 2,988 B sha256 `f0838d99…ec058`、`.elf` sha256 `d21acea7…1066` |
+| 主仓库影响 | 主固件源码/构建零改动；哈希闸门仍 **2/2 PASS**；`firmware/` 与旧 `build-dongle/` 本地产物已清掉；全仓检索无 `rng_dongle` 残留引用；`_dongle_sample.bin`（本地取样产物、历史忽略项）未动 |
+
+后续：新仓库无 GitHub 远端；需推远端时在 `E:/ymgui-rng-dongle` 加 remote 即可。RNG 协议实现已独立一份，若改协议需两边同步或在此仓库升版本。
