@@ -1,0 +1,14 @@
+110 shot 110_home
+145 down 285 200
+150 move 230 200
+155 move 170 200
+160 move 110 200
+165 up   25  200
+230 shot 230_page2
+275 down 285 200
+280 move 230 200
+285 move 170 200
+290 move 110 200
+295 up   25  200
+360 shot 360_page3
+360 quit

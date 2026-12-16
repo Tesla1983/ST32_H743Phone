@@ -1,0 +1,6 @@
+# pump 动作 参数
+10  shot 010_boot
+60  shot 060_boot_mid
+120 shot 120_home
+180 shot 180_home_late
+180 quit

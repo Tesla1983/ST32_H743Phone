@@ -1,0 +1,19 @@
+# 帧号 动作 参数
+110 shot 110_home
+130 down 128 295
+132 up   128 295
+190 shot 190_open_music
+240 shot 240_app_view
+260 down 65 460
+262 up   65 460
+320 shot 320_back_home
+340 down 272 460
+342 up   272 460
+400 shot 400_recents
+420 down 250 120
+424 move 200 120
+428 move 150 120
+432 move 100 120
+436 up   60  120
+500 shot 500_swipe
+500 quit

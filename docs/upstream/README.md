@@ -144,7 +144,7 @@ if (!img->use_key) {
    用 xip 读回的原图按双线性/最近邻放大到 284×230 与截图比：
    **双线性 65320/65320 = 100.00%（SAD 0）**，最近邻 33.92%（SAD 3.538）。
    测完用「清空」两段式清掉测试图（`g_img_board_count` 打开相册时才刷新，读到 0），回桌面截图与基线逐字节一致（`89cab7d6…`）。
-2. **`host_check` 的 phone_shell 构建当前是坏的**（`phone_shell.c` 引用 22 个 `BoardNet_*/BoardMusic_*` 函数与 5 个全局，宿主无桩 ⇒ 链接失败）。这是既有问题，本次改用"只链 YMGUI 库"的微测试绕过；要恢复宿主 UI 对拍需另补宿主桩（后续任务）。
+2. **`host_check` 的 phone_shell 构建当前是坏的**（`phone_shell.c` 引用 22 个 `BoardNet_*/BoardMusic_*` 函数与 5 个全局，宿主无桩 ⇒ 链接失败）。这是既有问题，本次改用"只链 YMGUI 库"的微测试绕过；要恢复宿主 UI 对拍需另补宿主桩（后续任务）。**→ 已于 2026-12-16 补桩修复，见第十节。**
 
 ---
 
@@ -209,4 +209,38 @@ if (!img->use_key) {
 | `apps/files.c` | 新增 `app_show`（`.show` 回调用）：重开 App 时按当前分类重扫，修「外部增删文件后重开仍是旧列表」 |
 
 **板上实测**：2 张页无孤条、文案正确、说明区浅底可读；外部 `mk` 5 个 `.bmp` → 重开 files 自动重扫 2→7、提示/滚动条恢复、拖拽 `scroll 0→110`；删 5 个后重开回到 2；A2 复测 0/0、`g_fault=0`；相册清空回归 0；桌面截图 `89cab7d6…` 逐字节同。尺寸 text +248 B（1,690,804）、FLASH 1,695,300 B（80.84%）；参考哈希 bin `8c0fd4aa…` / elf `46bf19a5…`。
+
+---
+
+## 十、宿主构建补桩 —— 恢复 UI 对拍（2026-12-16）
+
+**问题**：`host_check/build_host.sh` 链接失败（rc=1，exe 停在旧时间戳），根因三类：
+1. `BoardNet_*` 声明只在 `src/uart_link.h`，而 `phone_shell_board.h` 只在 `PHONE_SHELL_BOARD` 下 include 它；宿主没有 `src/` 头路径 ⇒ `weather.c / settings.c / phone_shade.c / phone_ui.c` 等全是隐式声明（`const char*` 返回值被当 `int`）；
+2. `phone_shell.c` 在宿主构建不 include `phone_shell_board.h`，但 `BoardScreen_FrameScratch` / `BoardMusic_CurrentName` 仍被调用；`phone_ime.h` 在 `YAOMI_IME=0` 的 else 分支缺 `PhoneIME_RegisterSelfAvoiding` 桩与 `g_diag_ime_visible` 声明；
+3. 所有 `Board*`（图库/文件/音乐/录音/蓝牙/网络/屏幕暂存）实现都在 `src/` 板级源码里，宿主侧一个定义都没有；`build_host.sh` 还漏了 `phone_lang.c`（`PhoneLang_*` 未定义）。
+
+**改动**（只动宿主测试基础设施，固件源码 0 改动）：
+| 文件 | 改动 |
+|---|---|
+| `host_check/host_board_shim.h`（新增） | 宿主声明补丁：`BoardNet_*` 原型（照抄 `uart_link.h`）、5 个诊断全局量（`g_cmd_tx/g_net_rd_pkts/g_net_radio_wifi/g_net_radio_bt/g_diag_ime_visible`）、`PhoneIME_RegisterSelfAvoiding`；`build_host.sh` 用 `-include` 强制引入 |
+| `host_check/host_board_stub.c`（新增） | 板级桩实现：无 ESP32 链路（时间 `--:--` / `未同步` / `等待天气` / WiFi 未知 `-1`）、空 TF 卡（图库/照片/笔记/音乐/录音 0 条）、系统无对端；`BoardScreen_FrameScratch` 返回静态 320×480 整帧（宿主抓屏同样走块平均）；无线电开关按 `$RD` 契约（`SetWifi/SetBt` 令 `g_cmd_tx++`，`Radio*On` 未回流返回 `-1`） |
+| `host_check/build_host.sh` | 加 `-include host_board_shim.h`、补 `phone_lang.c`、链 `host_board_stub.c` |
+| `host_check/ui_scripts/{home,pages,interact}.scr`（新增） | 三套脚本从被 `.gitignore` 忽略的 `out/` 移入可跟踪目录（原文件在 out/ 里不入库） |
+| `host_check/run_host_ui.sh`（新增） | 一键：构建宿主 → 跑三套脚本 → 输出 13 张 320×480 raw565 + PNG（`host_check/out/current/<suite>/`）并打印 sha256 |
+
+**验证**：
+- `bash host_check/build_host.sh` → **rc=0**，`host_check/build/phone_host.exe`（1.84 MB）生成；
+- `bash host_check/run_host_ui.sh` → **13/13 张 raw565**全部产出（320×480，307,200 B/张）；连续两次运行逐字节相同（确定性）；关键哈希：
+  - `120_home` `d6051c16…`、`230_page2` `39ca28d2…`、`360_page3` `46c5a37e…`
+  - `240_app_view`（音乐）`7aaccb1c…`、`400_recents` `c803741b…`
+- **与板端整帧逐字节对拍**（烧录 `a1ecbdc` 固件，SWD 读 `_frame_buf` 整帧 320×480）：
+  | 状态 | 宿主 vs 板端差异 |
+  |---|---|
+  | 桌面第 1 页（`120_home`） | **0 / 153600 像素** |
+  | 桌面第 2 页（`230_page2`） | **0 / 153600 像素** |
+  | 桌面第 3 页（`360_page3`） | **0 / 153600 像素** |
+  | 音乐 App 播放页（`240_app_view`） | 1955 px，仅曲名文字区 (53..268, 269..312)：板上 TF 有 `TOKYOHOT.WAV`、宿主桩空卡显示「（无曲目）」，其余逐字节相同 ⇒ 数据差异非渲染差异 |
+  - ⚠ 桌面直接对拍时先统一 ribbon 状态：板端 `g_ribbon_translucent=0`（配置被存成了不透明），宿主默认 `1`（半透明，出厂默认）；差集恰为 y=239..447 的 ribbon 混合区。把板上该运行时变量置 1 后 0 差异（未落盘）。
+- **`--selftest`**：可运行，但仍有 23 条断言失败 —— 均为既有漂移，与本次宿主桩无关（例：笔记「置顶」/相册「下一张」按钮坐标在 UI 拆分后未同步、音乐自检依赖卡上曲目、Wi-Fi 开关改 `$RD` 回流后旧断言仍要求同步翻转）；留待后续更新自检。
+- 固件二进制**未改**（只动 `host_check/` 与本文档），参考哈希不变：bin `8c0fd4aa…` / elf `46bf19a5…`，闸门 2/2 PASS。
 

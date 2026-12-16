@@ -1,0 +1,523 @@
+/* ===========================================================================
+ * 宿主构建的板级桩实现（无硬件时的"空数据"默认态）
+ *
+ * 与板上真实行为对齐的默认态：
+ *   - 无 ESP32 上行链路：时间未同步、天气等待、WiFi/BT 状态未知；
+ *   - TF 卡上没有图库/照片/笔记/音乐/录音条目；
+ *   - 抓屏整帧暂存用一块静态 320×480 缓冲（宿主行为与板级块平均一致）。
+ *
+ * 少数有状态的桩（无线电开关 / 静音）按 src/uart_link.c、src/main.c 的
+ * 契约实现，保证 phone_selftest.inc 里的断言可以真实通过。
+ * =========================================================================== */
+
+#include "host_board_shim.h"
+
+#include <stddef.h>
+#include <string.h>
+
+/* ---- 诊断全局量（板级定义在 src/uart_link.c / phone_ime.c）---- */
+volatile int      g_cmd_tx = 0;
+volatile uint32_t g_net_rd_pkts = 0;
+volatile int      g_net_radio_wifi = 0;
+volatile int      g_net_radio_bt = 0;
+volatile int32_t  g_diag_ime_visible = 0;
+
+/* ===================== BoardNet_*（无 ESP32 链路）===================== */
+
+int BoardNet_HasTime(void)
+{
+    return 0;
+}
+
+int BoardNet_HasWeather(void)
+{
+    return 0;
+}
+
+void BoardNet_ClockHM(char* out, int n)
+{
+    if (out == NULL || n <= 0) return;
+    const char* s = "--:--";
+    int i = 0;
+    while (s[i] != 0 && i < n - 1) { out[i] = s[i]; ++i; }
+    out[i] = 0;
+}
+
+void BoardNet_ClockHMS(char* out, int n)
+{
+    if (out == NULL || n <= 0) return;
+    const char* s = "--:--:--";
+    int i = 0;
+    while (s[i] != 0 && i < n - 1) { out[i] = s[i]; ++i; }
+    out[i] = 0;
+}
+
+void BoardNet_ClockHH(char* out, int n)
+{
+    if (out == NULL || n <= 0) return;
+    const char* s = "--";
+    int i = 0;
+    while (s[i] != 0 && i < n - 1) { out[i] = s[i]; ++i; }
+    out[i] = 0;
+}
+
+void BoardNet_ClockMM(char* out, int n)
+{
+    if (out == NULL || n <= 0) return;
+    const char* s = "--";
+    int i = 0;
+    while (s[i] != 0 && i < n - 1) { out[i] = s[i]; ++i; }
+    out[i] = 0;
+}
+
+int BoardNet_ColonBlink(void)
+{
+    return 1;   /* 未同步时冒号常亮（与 uart_link.c 一致） */
+}
+
+static void copy_text(char* out, int n, const char* s)
+{
+    if (out == NULL || n <= 0) return;
+    int i = 0;
+    if (s != NULL)
+        while (s[i] != 0 && i < n - 1) { out[i] = s[i]; ++i; }
+    out[i] = 0;
+}
+
+void BoardNet_DateText(char* out, int n)
+{
+    copy_text(out, n, "未同步");
+}
+
+void BoardNet_WeatherText(char* out, int n)
+{
+    copy_text(out, n, "等待天气");
+}
+
+int BoardNet_WeatherCode(void)
+{
+    return -1;
+}
+
+int BoardNet_CityCount(void)
+{
+    return 3;
+}
+
+const char* BoardNet_CityName(int i)
+{
+    static const char* const names[3] = {"杭州", "上海", "成都"};
+    if (i < 0 || i >= 3) return "";
+    return names[i];
+}
+
+int BoardNet_CityHasData(int i)
+{
+    (void)i;
+    return 0;
+}
+
+int BoardNet_CityCode(int i)
+{
+    (void)i;
+    return -1;
+}
+
+int BoardNet_CityTempX10(int i)
+{
+    (void)i;
+    return 0;
+}
+
+int BoardNet_CityRh(int i)
+{
+    (void)i;
+    return -1;
+}
+
+int BoardNet_CityPm25(int i)
+{
+    (void)i;
+    return -1;
+}
+
+int BoardNet_CityAqi(int i)
+{
+    (void)i;
+    return -1;
+}
+
+void BoardNet_CityTempText(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "--");
+}
+
+void BoardNet_CityCondText(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "等待数据");
+}
+
+void BoardNet_CitySubText(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+}
+
+int BoardNet_CityUpdatedCount(void)
+{
+    return 0;
+}
+
+int BoardNet_CityBusy(void)
+{
+    return 0;
+}
+
+int BoardNet_WifiUp(void)
+{
+    return -1;
+}
+
+int BoardNet_WifiRssi(void)
+{
+    return 0;
+}
+
+int BoardNet_WifiBars(void)
+{
+    return -1;
+}
+
+const char* BoardNet_WifiIp(void)
+{
+    return "";
+}
+
+/* 与 src/uart_link.c 同契约：$RD 回流前返回 -1（未知）；回流后按标志位。 */
+int BoardNet_RadioWifiOn(void)
+{
+    if (g_net_rd_pkts == 0u) return -1;
+    return g_net_radio_wifi ? 1 : 0;
+}
+
+int BoardNet_RadioBtOn(void)
+{
+    if (g_net_rd_pkts == 0u) return -1;
+    return g_net_radio_bt ? 1 : 0;
+}
+
+int BoardNet_SetWifi(int on)
+{
+    (void)on;
+    g_cmd_tx++;
+    return 0;
+}
+
+int BoardNet_SetBt(int on)
+{
+    (void)on;
+    g_cmd_tx++;
+    return 0;
+}
+
+int BoardNet_QueryRadio(void)
+{
+    g_cmd_tx++;
+    return 0;
+}
+
+/* ===================== 音频静音（输出门控）===================== */
+
+static int s_audio_mute = 0;
+
+int BoardAudio_MuteOn(void)
+{
+    return s_audio_mute;
+}
+
+void BoardAudio_SetMute(int on)
+{
+    s_audio_mute = on ? 1 : 0;
+}
+
+/* ===================== 抓屏整帧暂存（宿主用静态整帧，块平均与板级一致）===================== */
+
+static GYpx s_host_capture_frame[320 * 480];
+
+GYpx* BoardScreen_FrameScratch(int suppress_mirror)
+{
+    (void)suppress_mirror;
+    return s_host_capture_frame;
+}
+
+void BoardScreen_FrameScratchDone(void)
+{
+}
+
+/* ===================== 图库（空库）===================== */
+
+int BoardGallery_Count(void)
+{
+    return 0;
+}
+
+int BoardGallery_Info(int slot, unsigned int* off, unsigned int* len,
+                      unsigned int* w, unsigned int* h)
+{
+    (void)slot;
+    if (off) *off = 0u;
+    if (len) *len = 0u;
+    if (w) *w = 0u;
+    if (h) *h = 0u;
+    return -1;
+}
+
+const void* BoardGallery_Pixels(int slot)
+{
+    (void)slot;
+    return NULL;
+}
+
+int BoardGallery_Delete(int slot, int* next_valid)
+{
+    (void)slot;
+    if (next_valid) *next_valid = -1;
+    return 2;   /* 槽位非法 */
+}
+
+int BoardGallery_Next(int from)
+{
+    (void)from;
+    return -1;
+}
+
+int BoardGallery_FreeBytes(void)
+{
+    return 2 * 1024 * 1024;
+}
+
+int BoardGallery_Clear(void)
+{
+    return 0;
+}
+
+/* ===================== 文件管理器：照片 / 笔记（空目录）===================== */
+
+int BoardPic_Scan(void) { return 0; }
+int BoardPic_Count(void) { return 0; }
+
+int BoardPic_Name(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardPic_Size(int i, uint32_t* size)
+{
+    (void)i;
+    if (size) *size = 0u;
+    return -1;
+}
+
+int BoardPic_Import(int i)
+{
+    (void)i;
+    return -1;
+}
+
+int BoardPic_Busy(void) { return 0; }
+int BoardPic_LastRc(void) { return 0; }
+int BoardPic_Delete(int i) { (void)i; return 2; }
+
+int BoardNote_Scan(void) { return 0; }
+int BoardNote_Count(void) { return 0; }
+
+int BoardNote_Name(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardNote_Size(int i, uint32_t* size)
+{
+    (void)i;
+    if (size) *size = 0u;
+    return -1;
+}
+
+int BoardNote_Delete(int i) { (void)i; return 2; }
+
+int BoardNote_Load(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardNote_Save(int i, const char* text)
+{
+    (void)i;
+    (void)text;
+    return -1;
+}
+
+/* ===================== 蓝牙收文件（无对端）===================== */
+
+int BoardBt_Start(void) { return -2; }
+int BoardBt_Abort(void) { return -1; }
+int BoardBt_Busy(void) { return 0; }
+int BoardBt_State(void) { return 0; }
+int BoardBt_Progress(void) { return 0; }
+uint32_t BoardBt_Bytes(void) { return 0u; }
+uint32_t BoardBt_Total(void) { return 0u; }
+const char* BoardBt_Name(void) { return ""; }
+int BoardBt_LastRc(void) { return 0; }
+const char* BoardBt_StatusText(void) { return ""; }
+
+/* ===================== 音乐（空 /YMGUI/MUSIC）===================== */
+
+int BoardMusic_Scan(void) { return 0; }
+int BoardMusic_Count(void) { return 0; }
+
+int BoardMusic_Name(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardMusic_Size(int i, uint32_t* size)
+{
+    (void)i;
+    if (size) *size = 0u;
+    return -1;
+}
+
+int BoardMusic_Path(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardMusic_Delete(int i) { (void)i; return 2; }
+int BoardMusic_Play(int i) { (void)i; return -1; }
+int BoardMusic_PlayFile(const char* path) { (void)path; return -1; }
+void BoardMusic_Stop(void) {}
+int BoardMusic_Playing(void) { return 0; }
+int BoardMusic_LastRc(void) { return 0; }
+uint32_t BoardMusic_ElapsedMs(void) { return 0u; }
+uint32_t BoardMusic_TotalMs(void) { return 0u; }
+int BoardMusic_Seek(uint32_t ms) { (void)ms; return -1; }
+int BoardMusic_Pause(void) { return -1; }
+int BoardMusic_Resume(void) { return -1; }
+int BoardMusic_Paused(void) { return 0; }
+
+int BoardMusic_CurrentName(char* out, int n)
+{
+    copy_text(out, n, "");
+    return -1;
+}
+
+/* ===================== 录音机 / 录音列表（无设备、无条目）===================== */
+
+int BoardRec_Start(void) { return -1; }
+int BoardRec_Stop(void) { return 0; }
+int BoardRec_Active(void) { return 0; }
+int BoardRec_Pending(void) { return 0; }
+uint32_t BoardRec_ElapsedMs(void) { return 0u; }
+uint32_t BoardRec_Bytes(void) { return 0u; }
+const char* BoardRec_Name(void) { return ""; }
+const char* BoardRec_StatusText(void) { return ""; }
+int BoardRec_LastRc(void) { return 0; }
+int BoardRec_Scan(void) { return 0; }
+int BoardRec_Level(void) { return 0; }
+int BoardRec_MicOk(void) { return 0; }
+uint32_t BoardRec_PeakRaw(void) { return 0u; }
+int BoardRec_PlayLast(void) { return -1; }
+void BoardRec_StopPlay(void) {}
+int BoardRec_Playing(void) { return 0; }
+int BoardRec_PlayRc(void) { return 0; }
+
+int BoardRec_PlayName(char* out, int n)
+{
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardRec_EsRc(void) { return 0; }
+int BoardRec_AdcRetry(void) { return 0; }
+int BoardRec_Count(void) { return 0; }
+
+int BoardRec_ListName(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardRec_ListPath(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardRec_ListSize(int i, uint32_t* size)
+{
+    (void)i;
+    if (size) *size = 0u;
+    return -1;
+}
+
+uint32_t BoardRec_DurationMs(int i) { (void)i; return 0u; }
+
+int BoardRec_DateText(int i, char* out, int n)
+{
+    (void)i;
+    copy_text(out, n, "");
+    return -1;
+}
+
+int BoardRec_IsValid(int i) { (void)i; return 0; }
+int BoardRec_PlayIndex(void) { return -1; }
+int BoardRec_PlayList(int i) { (void)i; return -1; }
+void BoardRec_PlayStop(void) {}
+int BoardRec_PlayPause(void) { return -1; }
+int BoardRec_PlayResume(void) { return -1; }
+int BoardRec_PlayPaused(void) { return 0; }
+uint32_t BoardRec_PlayElapsedMs(void) { return 0u; }
+uint32_t BoardRec_PlayTotalMs(void) { return 0u; }
+int BoardRec_PlaySeek(uint32_t ms) { (void)ms; return -1; }
+
+int BoardRec_Delete(int i, int* next_valid)
+{
+    (void)i;
+    if (next_valid) *next_valid = -1;
+    return 2;
+}
+
+int BoardRec_Rename(int i, const char* newname)
+{
+    (void)i;
+    (void)newname;
+    return -1;
+}
+
+int BoardRec_Share(int i) { (void)i; return -1; }
+
+/* ===================== 杂项 ===================== */
+
+uint32_t BoardCycNow(void)
+{
+    return 0u;
+}
+
+void PhoneIME_RegisterSelfAvoiding(struct GYobj* root)
+{
+    (void)root;
+}

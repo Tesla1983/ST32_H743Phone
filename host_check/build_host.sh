@@ -31,7 +31,7 @@ LIB=$(ls $Y/CONFIG/*.c $Y/DEBUG/*.c $Y/COMMON/GEOM/*.c $Y/COMMON/MATH/*.c \
          $Y/OPOBJ/*.c $Y/CORE/*.c $Y/GUI/*.c $Y/ANIM/*.c $Y/WIDGET/*.c \
          $Y/STATE/*.c $Y/PLUGIN/*.c $Y/HAL/*.c | grep -v '/CONFIG/YMGUI_Mem\.c$')
 
-APP="$P/phone_shell.c $P/phone_font.c $P/phone_locale.c $P/phone_launcher.c"
+APP="$P/phone_shell.c $P/phone_font.c $P/phone_locale.c $P/phone_lang.c $P/phone_launcher.c"
 APP="$APP $P/phone_ui.c $P/phone_app.c $P/phone_shade.c $P/phone_desktop.c"
 APP="$APP $P/phone_quick.c $P/phone_quick_defaults.c $P/phone_quick_builtin.c"
 APP="$APP $(ls $P/apps/*.c | grep -v 'example\.c$' | tr '\n' ' ')"
@@ -44,8 +44,9 @@ echo "库源文件 $(echo $LIB | wc -w) 个，应用源文件 $(echo $APP | wc -
 "$CC" -std=gnu99 -O1 -g -Wno-unused-parameter -Wno-sign-compare $INC \
     -DYMGUI_COLOR_DEPTH=16 -DYMGUI_ANIM=1 -DYAOMI_IME=0 \
     -DGB2312_BIN_PATH="\"$FONT_BIN\"" \
+    -include "$H/host_board_shim.h" \
     -o "$B/phone_host.exe" \
-    $APP $LIB "$H/ymgui_mem_host.c" "$H/host_lcd_stub.c" -lm
+    $APP $LIB "$H/ymgui_mem_host.c" "$H/host_lcd_stub.c" "$H/host_board_stub.c" -lm
 
 echo "构建成功: $B/phone_host.exe"
 ls -la "$B/phone_host.exe"
