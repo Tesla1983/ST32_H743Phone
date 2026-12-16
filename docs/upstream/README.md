@@ -303,3 +303,35 @@ if (!img->use_key) {
 | **P1-1 分片化设计** | 新增 `docs/IMG_IMPORT_TIME_SLICING_PLAN.md`：`img_store_poll` 阻塞点、XIP 不变式、策略 A（每切片恢复映射）与策略 B（UI 冻结但主循环返回）、状态机骨架、M0–M5 里程碑与回退开关 | 仅设计，实现待立项 + 上板验证 |
 
 验证：`bash host_check/ci_check_host.sh` rc=0（selftest OK、13/13 raw565 两遍一致）；板级重建 + 哈希闸门 2/2 PASS。
+
+---
+
+## 十三、P1-1：图库导入分片化（`img_store_poll` 非阻塞状态机，2026-12-16）
+
+把阻塞数秒的图库导入改成可恢复状态机；每个切片返回前恢复 XIP 映射，主循环渲染/触摸/音频/网络照常运行（策略 A）。
+
+| 文件 | 改动 |
+|---|---|
+| `src/img_store.c` | 新增 `ImgSlice_t s_is`（普通 `.bss`，启动清零）与 `bmp_begin/bmp_step/bmp_finish`：每拍只读一组源行 + 写 1 个 4 KB 块；`import_jpeg` 改为 `jpeg_begin/jpeg_step/jpeg_finalize`：`HAL_JPEG_Pause/Resume`，ISR 回调只置 `paused_in/paused_out` 并暂停 FIFO，输入补块（`jpeg_read_aligned`）与输出块行转码/4 KB 写都在主循环上下文；尾部残留块复用同路径；超时 8 s；每拍写 QSPI 前 `exit_mmap + probe read`，返回前 `enter_mmap` |
+| `src/img_store.c` | 只读 Gallery 访问器（Count/Info/Pixels/Next）去掉 busy 拦截；`FreeBytes`、`Delete`、`Clear`、新导入仍按 busy 拒绝并发 |
+| `src/img_store.h` | 新增诊断 extern：`g_img_slices / g_img_slice_ms_max / g_img_slice_cyc_max / g_img_last_slices / g_img_state`；更新 busy 语义注释 |
+| `src/main.c` | 去掉 `g_img_busy` 对触摸与渲染的门闩（每拍切片间 XIP 已恢复映射）；新增 `g_img_busy_ticks / g_img_busy_refr` 并发留证 |
+| `tools/img_slice_check.py`（新增） | 板级验收：清空图库 → 写带时变色块的 BMP（强制真实扇区擦写）→ 导入 → 校验单切片耗时、最长拍、busy 期间主循环/渲染计数、像素逐字节、重复导入去重（rc=17） |
+| `tools/gallery_shot.py` | 修正「下一张」按钮坐标旧值 (160,426)→(62,426)（底栏三键拆分后的漂移，原坐标落在「删除」键） |
+
+### 验收结果（最终固件 bin `21aef597…` / elf `66870684…`）
+
+| 项 | 结果 |
+|---|---|
+| 尺寸 | text 1,691,484 → **1,693,332**（+1,848 B）；bss 773,564 → 773,724（+160 B）；FLASH **1,697,828 B（80.96%）** |
+| `tools/img_slice_check.py`（192×128 BMP，真实擦写） | **PASS**：rc=0、像素失配 **0**；**14 拍**；单切片最大 **48~57 ms**；`g_tick_ms_max` **50~58 ms**（旧阻塞实现同图约 1 s 在一拍内跑完）；`g_img_busy_ticks/refr = 13/13`；重复导入 rc=17、条目数不变 |
+| `tools/jpeg_check.py` 240×180 / 284×230 | **OK**（平坦区平均误差 2.72 / 2.73、超差 0；37 / 51 拍；最坏切片 54~98 ms） |
+| 超限 JPEG 328×200 | rc=7（`RC_TOO_WIDE`，parse 阶段拒收） |
+| 导入期间触摸 | 注入桌面横滑：`home_index 0→1`；`g_img_busy_ticks/refr=36/36`；切片最大 54 ms |
+| `tools/img_check.py`（96×64 BMP） | **PASS**（另验证清空后 rc=0，重复导入 rc=17 去重正常） |
+| `tools/files_check.py` | **PASS**（清空图库后：扫描 2→3、导入 rc=0、笔记往返 0 失配） |
+| `tools/gallery_shot.py` | 第 1 张（BMP）/ 第 2 张（JPEG，修正坐标后）截图正常，caption `1/3`→`2/3` |
+| 宿主自检 | `bash host_check/ci_check_host.sh` 仍全过（--selftest OK、13/13 raw565 两遍一致） |
+| 健康 | `g_fault=0`、`g_shell_rc=0`；新参考哈希闸门 2/2 PASS |
+
+**注意事项**：`img_store_poll` 任一返回路径必须先 `qspi_enter_mmap()`；状态字段不要放入 `.bss_img`（NOLOAD，暖复位不清零）；JPEG ISR 里不得再调用 FatFs/QSPI。

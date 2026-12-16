@@ -117,6 +117,10 @@ volatile uint32_t g_tick_ms    = 0;           /* 上一拍实测经过的毫秒�
  * 【判据】正常情况下应 ≈16~20 ms（主循环未被阻塞）；数值越大 = 被 I2C/渲染阻塞得越久。 */
 volatile uint32_t g_tick_ms_max = 0;          /* 开机以来单拍最长耗时（ms）；SWD 写 0 可清零 */
 volatile uint32_t g_tick_ms_over20 = 0;       /* 单拍 > 20 ms 的拍数（正常 0）*/
+/* P1-1 分片化并发留证：图库导入（g_img_busy=1）期间主循环/渲染仍在推进的拍数。
+ * 老实现导入是阻塞的：这两个计数不会增长；分片后应随拍数明显增长。 */
+volatile uint32_t g_img_busy_ticks = 0;       /* g_img_busy=1 期间主循环跑过的拍数 */
+volatile uint32_t g_img_busy_refr  = 0;       /* g_img_busy=1 期间进入渲染块的次数 */
 volatile uint32_t g_dwt_hz     = 0;           /* DWT 计数频率（= CPU 主频），用于核对时基 */
 
 /* CYCCNT 快照：给不直接包含 CMSIS 头的模块（如 phone_ime.c 的按键耗时台架）用。 */
@@ -922,19 +926,11 @@ int main(void)
 
         g_loop_count++;
 
-        /* 触摸：扫描厂商驱动并把坐标注入 YMGUI（拉取式，无中断） */
-        /* 图库导入期间（g_img_busy=1）连触摸也不处理：输入路径会查中文输入法，
-         * 而 IME 词典就放在 XIP 上，退出映射时读它会拿到未知数据。
-         * ⚠ 当前 img_store_poll 是**阻塞式**一次性跑完（几秒），主循环卡在里面，
-         *   下面这两个判断在同一拍里其实轮不到；留着是为两件事：
-         *   ① 将来把导入改成"分帧推进"（每帧写一个块、让出主循环）时，
-         *      这道门闩就是必须的了，先按正确结构摆好；
-         *   ② 防御任何中断/回调路径在导入期间碰 UI。
-         *   别把它当成"现在就有用"的装饰 —— 它的价值在分帧化之后。 */
-        if (g_img_busy == 0u)
-        {
-            touch_port_poll();
-        }
+        /* 触摸：扫描厂商驱动并把坐标注入 YMGUI（拉取式，无中断）。
+         * 图库导入已分片（P1-1）：img_store_poll 每个切片返回前都会 qspi_enter_mmap()，
+         * 主循环跑在切片之间时 XIP 始终可读 ⇒ 导入期间触摸照常处理（并发写由 busy 拒绝）。
+         * ⚠ 以后改 img_store 状态机务必保持"每拍返回前恢复映射"这条硬规矩。 */
+        touch_port_poll();
         g_mark_poll = g_loop_count;
 
         /* ★ I2C 现场重定时（排障钩子，SWD 写 g_es_i2c_req=1 触发一次）。
@@ -991,9 +987,11 @@ int main(void)
          *   它读的是本拍刚解析出来的 $!BD 收齐标志与 $!RS,BTF / $BT 状态帧。 */
         bt_recv_poll(uptime_ms);
 
-        if (g_ctx_rc == 1 && g_img_busy == 0u)
+        /* 图库导入分片后主循环每拍都照常渲染（切片之间 XIP 已恢复映射，见 img_store.h）。 */
+        if (g_ctx_rc == 1)
         {
             uint32_t c0 = DWT->CYCCNT;
+            if (g_img_busy != 0u) { g_img_busy_refr++; }
             if (g_shell_rc == 0)
             {
                 /* 抓屏前强制重绘：脏区为空时 YMGUI_Refresh 直接 return，
@@ -1222,6 +1220,8 @@ int main(void)
          * 改成：本轮花了多久就补多少，永远凑够 TARGET_FRAME_MS。
          * 好处是无论有没有重绘负载，节拍恒定；ymgui 的动画时基本来就走 DWT 实测毫秒
          * （Inject_Tick(ms)），所以动画速度不会因为帧率变化而变快或变慢。 */
+        if (g_img_busy != 0u) { g_img_busy_ticks++; }
+
         spent_ms = (DWT->CYCCNT - now) / (g_dwt_hz / 1000u);
         rest_ms  = (spent_ms < FRAME_TARGET_MS) ? (FRAME_TARGET_MS - spent_ms) : 1u;
         delay_ms((uint16_t)rest_ms);

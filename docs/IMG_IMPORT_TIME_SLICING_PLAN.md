@@ -89,3 +89,28 @@ static struct {
 - **跨拍状态暴露给 OS 侧中断**：音频/网络路径若访问 XIP（如状态文字/字体），在策略 A 下
   需确保它们只在 `mmap` 恢复后的拍内运行（主循环顺序天然满足；中断回调不得读 XIP）。
 - **回退开关**：保留编译期/运行期回退（如 `g_img_slice_en=0` 走旧阻塞实现），板端异常时可一键退回。
+
+
+---
+
+## 7. 实施结果（2026-12-16）
+
+**状态：已实施并上板验收通过。** 实际实现选型与上文的对应关系：
+
+| 设计项 | 实际落地 |
+|---|---|
+| 策略 | 采用**策略 A（每切片恢复映射）**：`img_store_poll` 每次推进一步后必调 `qspi_enter_mmap()`，`main.c` 去掉 `g_img_busy` 对渲染/触摸的门闩，只读 Gallery 访问器放行；删除/清空/新导入写路径仍按 busy 拒绝 |
+| M1 BMP 分片 | `bmp_begin()` + 每拍 1 块 `bmp_step()`（读源行→转 RGB565→4 KB `qspi_write`）+ `bmp_finish()`；局部变量搬入 `.bss` 的 `ImgSlice_t s_is`（不能放 `.bss_img` NOLOAD：暖复位不清零） |
+| M2 JPEG 分片 | 用 `HAL_JPEG_Pause/Resume`：ISR 回调只置 `paused_in/paused_out` 并暂停对应 FIFO；`jpeg_step()` 在主循环里补输入块（`jpeg_read_aligned`）、按行转码 s_jyuv 并写 4 KB 块；尾部残留块复用同一路径；超时 8 s |
+| M3 并发 UI | 每拍渲染/触摸照常；新增 `g_img_busy_ticks / g_img_busy_refr` 留证 |
+| M4 删除 | 保持同步：单张删除只写 16 B 索引（至多一次扇区擦除 ~45 ms），耗时记入 `g_img_slice_ms_max` |
+| M5 诊断 | 新增 `g_img_slices / g_img_slice_ms_max / g_img_slice_cyc_max / g_img_last_slices / g_img_state` |
+
+**实测**（最终固件 bin `21aef597…` / elf `66870684…`，`text 1,693,332` / FLASH 1,697,828 B 80.96%）：
+
+- `tools/img_slice_check.py`（192×128 BMP 带时变色块，强制真实擦写）：14 拍；单切片最大 **48~57 ms**；`g_tick_ms_max` **50~58 ms**（旧阻塞实现同图在单拍内跑完 ~1 s）；导入期间 `g_img_busy_ticks=13`、`g_img_busy_refr=13`；XIP 读回像素失配 0；重复导入 rc=17 且条目数不变。
+- JPEG：240×180（37 拍）与 284×230（51 拍）像素判定 OK（平坦区平均误差 2.72~2.73、超差 0）；超限 328×200 → rc=7；最坏切片 54~98 ms（单扇区擦写波动）。
+- 导入期间触摸：注入桌面横滑，`home_index 0→1`、`g_img_busy_ticks/refr=36/36`、`g_fault=0`。
+- 回归：`img_check.py` PASS、`files_check.py` PASS（清空图库后，避免去重 rc=17 干扰）、`gallery_shot.py` 修正「下一张」坐标后目视通过、宿主 `--selftest` 仍 0 失败。
+
+**遗留注意**：`img_store_poll` 的**任一返回路径都必须先 `qspi_enter_mmap()`**（`img_store_poll` 外层已做兜底调用）；新增状态字段不要放进 `.bss_img`（NOLOAD，暖复位不清零）；`gallery_shot.py` 等测试脚本的按钮坐标需随 UI 布局同步（本轮已修 `NEXT_XY=(62,426)`）。

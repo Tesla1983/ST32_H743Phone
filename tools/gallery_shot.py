@@ -20,7 +20,7 @@ YMGUI_Refresh 直接 return ⇒ 镜像停在上一次抓的老帧）。现成封
 ----
     python tools/gallery_shot.py                 # 完整流程：抓 2 张
     python tools/gallery_shot.py --probe-icon    # 只探测相册图标坐标，不抓屏
-    python tools/gallery_shot.py --next-xy 160 390
+    python tools/gallery_shot.py --next-xy 62 426
 """
 import argparse
 import sys
@@ -35,13 +35,13 @@ import ribbon_check as rc
 GALLERY_ID = 2          # PHONE_APP 顺序：TASKS=0 MUSIC=1 GALLERY=2 SETTINGS=3
 
 # 「下一张风景」按钮的**绝对屏幕坐标**推导（别再猜，2026-10-08 踩过）：
-#   gallery.c 里 PhoneUI_button(view, 18, 373, 284, 34) ⇒ 按钮中心内容坐标 (160, 390)
+#   gallery.c 里底部一行拆成三键：下一张 (18,373,88,34) / 删除 (116,373) / 清空 (214,373)
 #   但那是 **view 坐标**，不是屏幕坐标。app_views[i] 在 phone_shell.c:1483 建在
 #   (0, 36, W, 412) ⇒ 要加 y=+36。
 #   ⚠ 曾按"设置页 abs y = 92 + 内容 y"的印象直接点 (160,390)，那其实落在
 #     "示例风景 / Yaomi 相册" 那个**纯 label** 上（无 event_cb），点了当然没反应，
 #     两张抓屏 md5 完全一致，很容易误判成"切换逻辑坏了"。
-NEXT_XY = (160, 426)    # = (18 + 284/2, 36 + 373 + 34/2)
+NEXT_XY = (62, 426)     # = 下一张按钮中心 (18 + 88/2, 36 + 373 + 34/2)；旧值 (160,426) 落在中间删除键
 
 # 候选图标坐标：设置图标(SETTINGS=3)实测在 (250,268)，图标 49×51、栅格间距约 65px
 # ⇒ 同排往左推 65 就是 GALLERY=2。作为首选，探测失败再逐个试。

@@ -29,7 +29,9 @@
  * ⇒ 两条硬规矩：
  *   ① 任何 indirect 写之后、下一次 XIP 读之前，**必须 qspi_enter_mmap()**
  *      （import_bmp 结尾与 img_store_poll 末尾各有一处，后者是兜底）；
- *   ② 导入期间 `g_img_busy = 1`，主循环跳过渲染与触摸（见 main.c 挂载处）。
+ *   ② 导入/擦写期间 `g_img_busy = 1`；分片化（P1-1）后每个切片返回前都会
+ *      qspi_enter_mmap()，所以主循环每拍（切片之间）XIP 仍可读，渲染/触摸照常；
+ *      写路径（删除/清空/新导入）仍按 busy 拒绝并发。
  *
  * 【为什么 QSPI 必须按 4 KB 块写】
  * qspi_write 内部是「读整个扇区 → 擦 → 改 → 写回」。若每次只写 256 B page，
@@ -69,9 +71,14 @@
 
 /* ---- 诊断量（DTCM 的 .bss，SWD 直读）---- */
 
-extern volatile uint32_t g_img_busy;        /* ★1 = 独占期，主循环必须跳过渲染/触摸 */
+extern volatile uint32_t g_img_busy;        /* 1 = 分片导入/同步操作进行中（写路径忙；只读索引可照常） */
 extern volatile uint32_t g_img_test;        /* 1=导入 BMP  2=XIP 冲突探针  3=清空图库 */
 extern volatile uint32_t g_img_rc;          /* 0=成功；非 0 见下面的 RC_* */
+extern volatile uint32_t g_img_slices;        /* 累计分片推进次数 */
+extern volatile uint32_t g_img_slice_ms_max;  /* 单次 img_store_poll 最长耗时（ms，SWD 写 0 清零）*/
+extern volatile uint32_t g_img_slice_cyc_max; /* 同上（DWT 周期数）*/
+extern volatile uint32_t g_img_last_slices;   /* 最近一次导入用了几拍 */
+extern volatile uint32_t g_img_state;         /* 0=空闲 1=BMP 分片 2=JPEG 分片 */
 
 /* ---- 失败返回码（g_img_rc）----
  * 2026-10-11 从 img_store.c 搬到这里：bt_recv.c 的 UI 文案要按它翻译，

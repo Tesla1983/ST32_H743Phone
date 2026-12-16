@@ -17,9 +17,23 @@
 
 | # | 项 | 范围与验收 | 状态 |
 |---|---|---|---|
-| P1-1 | **`img_store_poll` / QSPI 擦写分片化** | 把 BMP/JPEG 导入、删除的阻塞流程改为可恢复状态机，每拍只做有限工作；保留 XIP 映射不变式；验收含导入耗时上限、动画/触摸/音频/网络并发不卡死、既有图片验收脚本回归。设计与里程碑见 `docs/IMG_IMPORT_TIME_SLICING_PLAN.md` | 📝 设计完成，实现待立项 |
+| P1-1 | **`img_store_poll` / QSPI 擦写分片化** | 把 BMP/JPEG 导入、删除的阻塞流程改为可恢复状态机，每拍只做有限工作；保留 XIP 映射不变式；验收含导入耗时上限、动画/触摸/音频/网络并发不卡死、既有图片验收脚本回归。设计与里程碑见 `docs/IMG_IMPORT_TIME_SLICING_PLAN.md` | ✅ 已实施（2026-12-16，见下） |
 | P1-2 | **ESP32 固件独立仓库 + 协议版本号** | 新板 ESP32 接上后：对端固件公开为独立仓库；`$?PING` 响应带回协议版本；两侧按 `docs/ESP32_LINK_PROTOCOL.md` 的兼容规则维护 | ⏸ 等新板 ESP32 接上 |
 | P1-3 | **硬件资料归档** | 原理图/模块接线图的允许公开版本 + 硬件版本说明放入 `docs/hw_ref/`；README 引用改为仓库内文档（本机盘符路径已去） | ⏸ 待提供可分发资料 |
+
+### P1-1 实施结果（2026-12-16）
+
+- **BMP**：拆成 `bmp_begin()` / 每拍一次 `bmp_step()`（一块 4 KB）/ `bmp_finish()`，局部变量迁入 `.bss` 的 `ImgSlice_t`；像素算法/索引/去重不变。
+- **JPEG**：`HAL_JPEG_Pause/Resume` 把解码改成可恢复状态机；ISR 回调只置 `paused_in/paused_out` 并暂停 FIFO，输入补块（`jpeg_read_aligned`）、输出块行转码与 4 KB 写都在主循环切片里完成（顺带消除 ISR 里做 FatFs 与 QSPI 擦写）。超时兜底 8 s，尾部不足块走同一路径补处理。
+- **XIP/并发**：每个切片返回前 `qspi_enter_mmap()`；`main.c` 去掉 `g_img_busy` 对渲染/触摸的门闩；只读 Gallery 访问器不再被 busy 拦截；删除/清空/新导入写路径仍按 busy 拒绝。
+- **删除**：单张删除仅改 16 B 索引（单次扇区擦写，~45 ms 上限），保持同步并纳入切片耗时留证。
+- **诊断**：新增 `g_img_slices / g_img_slice_ms_max / g_img_slice_cyc_max / g_img_last_slices / g_img_state`，`main.c` 增 `g_img_busy_ticks`（busy 期间主循环拍数）与 `g_img_busy_refr`（busy 期间渲染次数）。
+- **实测**（`tools/img_slice_check.py`、`tools/jpeg_check.py`、`tools/files_check.py`、`tools/img_check.py`、导入中触摸横滑）：
+  - 192×128 BMP：14 拍、单切片最大 **48~57 ms**（旧实现整张一拍 200ms~数秒；本图旧口径 207ms for 96×64，按比例约 1 s）；`g_tick_ms_max` 50~58 ms；busy 期间主循环 13 拍、渲染 13 次；像素失配 0；重复导入 rc=17、条目数不变。
+  - JPEG 240×180：37 拍、像素判定 OK（平坦区平均误差 2.72、超差 0）；284×230：51 拍、OK；超限 328×200 → rc=7（parse 拒收）。
+  - 导入期间注入桌面横滑：`home_index 0→1`、`g_img_busy_ticks=36`、`g_img_busy_refr=36`、切片最大 54 ms、`g_fault=0`。
+  - `files_check.py` PASS（清空图库后）；`img_check.py` PASS；`gallery_shot.py` 修正「下一张」坐标 (62,426) 后目视第 1/2 张正确。
+  - 固件 `text 1,693,332`（+1,848 B）/ `bss +160 B`；FLASH `1,697,828 B`（80.96%）；新参考哈希 bin `21aef597…` / elf `66870684…`。
 
 ## 不采纳 / 暂缓（附理由）
 

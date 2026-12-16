@@ -84,6 +84,17 @@ volatile uint32_t g_img_del_req  = 0xFFFFFFFFu;   /* 0xFFFFFFFF = 无请求；�
 volatile int      g_img_del_rc   = -1;            /* 0 成功；1 忙；3 flash 写失败 */
 volatile int      g_img_del_next = -1;            /* 删完后下一个有效槽位 */
 
+/* ---- 分片状态机诊断（P1-1，2026-12-16）----
+ * 背景：img_store_poll 原来是阻塞式一次性跑完（大图几秒，主循环/触摸/渲染全停）。
+ * 现在 BMP/JPEG 导入拆成可恢复状态机：每次 img_store_poll 只推进一个"切片"
+ * （BMP 一个 4 KB 块写；JPEG 一块输入补齐 / 一块输出的行转码 / 一次 4 KB 写），
+ * 每拍返回前一律 qspi_enter_mmap()，因此主循环每一拍都能保证 XIP 可读、UI/触摸可跑。 */
+volatile uint32_t g_img_slices        = 0;  /* 累计切片次数（每次推进态 poll +1）*/
+volatile uint32_t g_img_slice_ms_max  = 0;  /* 单次 img_store_poll 最长耗时（ms，SWD 写 0 清零）*/
+volatile uint32_t g_img_slice_cyc_max = 0;  /* 同上（DWT 周期数）*/
+volatile uint32_t g_img_last_slices   = 0;  /* 最近一次导入用了几拍 */
+volatile uint32_t g_img_state         = 0;  /* 0=空闲 1=BMP 分片 2=JPEG 分片 */
+
 volatile uint32_t g_img_qdiag[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 volatile uint32_t g_img_board_count = 0xFFFFFFFFu;
 volatile uint32_t g_img_slot_snap[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -517,7 +528,41 @@ static int find_duplicate_of(uint32_t slot, uint32_t off, uint32_t len,
     return 0;
 }
 
-static uint32_t import_bmp(void)
+/* ---- BMP 导入状态机（P1-1，2026-12-16）----
+ * 原 import_bmp() 是"一次跑完整张图"：循环里每块 qspi_write 4 KB（擦扇区 ~45 ms），
+ * 一张 320×240 要 2~3 秒，主循环、触摸、渲染全被憋住。
+ * 拆成 bmp_begin() + 每拍一次 bmp_step()（一次只写一块）+ bmp_finish()：
+ *   · 局部变量搬进 s_is，文件句柄保持打开（s_fil）；
+ *   · 每拍写 QSPI 前显式 qspi_exit_mmap() + 探测读（沿用老规避开"退映射前大量 XIP
+ *     读导致 qspi_write 超时"的坑），返回前一律 qspi_enter_mmap()。 */
+
+#define IMG_RUNNING   0xFFFFFFFEu   /* 状态机"进行中"返回值（真 RC 都是 0..17）*/
+#define IMG_CYC_PER_MS 400000u      /* g_dwt_hz = 400 MHz（main.c 固定）*/
+
+typedef struct
+{
+    uint32_t state;        /* 0=空闲 1=BMP 运行 2=JPEG 运行 */
+    uint32_t start_cyc;    /* 本次触发起点（算 g_img_cyc）*/
+    uint32_t slices;       /* 本次用了几拍 */
+    /* ---- BMP 上下文 ---- */
+    uint32_t offbits;
+    uint32_t src_w, src_h, bpp, scale;
+    uint32_t src_row_bytes, row_bytes;
+    uint32_t out_w, out_h, out_len;
+    uint32_t slot, slot_off, nblk;
+    uint32_t k;            /* 下一块序号（按处理顺序 0..nblk-1）*/
+    uint32_t blk_first;
+    int      bdir;
+    int      topdown;
+    FSIZE_t  cur;
+    int      seeked;
+} ImgSlice_t;
+
+/* 状态机上下文放普通 .bss（启动清零）——⚠ 不能放 .bss_img（NOLOAD，启动不清零）：
+ * 暖复位时若上次导入被中途复位，残留的 state 会让开机第一拍就去写 QSPI。 */
+static ImgSlice_t s_is;
+
+static uint32_t bmp_begin(void)
 {
     uint8_t hdr[54];
     UINT    br = 0;
@@ -526,23 +571,16 @@ static uint32_t import_bmp(void)
     uint32_t src_row_bytes, out_w, out_h, out_len, row_bytes;
     uint32_t slot, slot_off, nblk, used, scale;
     int      topdown;
-    uint32_t k, i;
 
-    /* ---- 1) 文件已挂载？ ---- */
     g_img_step = STEP_MOUNT;
-    if (fatfs_ensure_mounted() != 0)
-    {
-        return RC_FS_MOUNT;
-    }
+    if (fatfs_ensure_mounted() != 0) { return RC_FS_MOUNT; }
 
-    /* ---- 2) 打开 ---- */
     g_img_step = STEP_OPEN;
     g_img_path[IMG_PATH_MAX - 1u] = '\0';
     fr = f_open(&s_fil, g_img_path, FA_READ);
     g_img_fs_rc = (uint32_t)fr;
     if (fr != FR_OK) { return RC_OPEN; }
 
-    /* ---- 3) 读头 ---- */
     g_img_step = STEP_HDR;
     fr = f_read(&s_fil, hdr, sizeof(hdr), &br);
     g_img_fs_rc = (uint32_t)fr;
@@ -552,14 +590,12 @@ static uint32_t import_bmp(void)
         return RC_READ_HDR;
     }
 
-    /* ---- 4) 解析 ---- */
     g_img_step = STEP_PARSE;
     if (!((hdr[0] == 'B') && (hdr[1] == 'M'))) { (void)f_close(&s_fil); return RC_NOT_BMP; }
-
     offbits  = rd32(hdr + 10u);
     src_w    = rd32(hdr + 18u);
     {
-        int32_t hh = (int32_t)rd32(hdr + 22u);   /* 有符号：负数 = top-down */
+        int32_t hh = (int32_t)rd32(hdr + 22u);
         topdown = (hh < 0) ? 1 : 0;
         src_h   = (hh < 0) ? (uint32_t)(-hh) : (uint32_t)hh;
     }
@@ -576,7 +612,7 @@ static uint32_t import_bmp(void)
     if (compress != 0u) { (void)f_close(&s_fil); return RC_COMPRESS; }
     if (!((bpp == 24u) || (bpp == 16u))) { (void)f_close(&s_fil); return RC_BPP; }
 
-    src_row_bytes = ((src_w * (bpp / 8u)) + 3u) & ~3u;   /* BMP 每行按 4 字节对齐 */
+    src_row_bytes = ((src_w * (bpp / 8u)) + 3u) & ~3u;
     if (src_row_bytes > LINE_MAX) { (void)f_close(&s_fil); return RC_TOO_WIDE; }
 
     out_w = src_w / scale;
@@ -590,18 +626,11 @@ static uint32_t import_bmp(void)
     g_img_out_h     = out_h;
     g_img_out_bytes = out_len;
 
-    /* ---- 5) 分配槽位 ----
-     * 【为什么不逐条读 XIP】见 idx_used_in 上方的注释：导入紧接着就要 qspi_write
-     * （必须先退出映射），而"退出映射前刚做过大量 XIP 读"实测会让后续命令超时。
-     * ⇒ 把整个索引扇区**一次**拷进 s_blk，在 RAM 副本上扫描：
-     *   XIP 读从 256 次降到 1 次，且拷完立刻用 __DSB() 把总线上的读排空。
-     *   （s_blk 后面还要当输出块缓冲用，所以扫描完必须先用完索引副本。） */
+    /* 分配槽位：整段索引拷进 s_blk 在 RAM 上扫（避免退出映射前大量 XIP 读） */
     g_img_step = STEP_ALLOC;
     memcpy(s_blk, (const void *)XIP_PTR(IMG_IDX_ADDR), IMG_BLK);
     __DSB();
     __ISB();
-    /* ★分配改"空洞优先"（2026-10-11）：删过图之后要能复用腾出来的空间，
-     * 见 idx_alloc_in 上方注释。used 在这里的语义 = "本张要写到的起点"。 */
     used = idx_alloc_in(s_blk, out_len);
     if (used == 0xFFFFFFFFu) { (void)f_close(&s_fil); return RC_NO_SPACE; }
 
@@ -617,155 +646,167 @@ static uint32_t import_bmp(void)
     slot_off = used;
     g_img_slot = slot;
 
-    /* ---- 6) 逐块导入 ----
-     *
-     * 【为什么输出块要从后往前写】BMP 是 bottom-up（文件第 0 行 = 图像最底行），
-     * 而 GYimg 要 top-down。若按输出顺序正着写，源行就得倒着读 ⇒ 每次 f_lseek
-     * 往回退，FatFs 会从文件头重走簇链 ⇒ 慢。
-     * 反过来：**输出块从最后一个开始写**，则每个块对应的源行区间在文件里是递增的，
-     * 块内也从后往前填行 ⇒ 源文件**全程顺序读**，一次回退 lseek 都不需要。
-     * （top-down 的 BMP 正相反，所以下面按 topdown 决定遍历方向。）
-     */
+    s_is.offbits       = offbits;
+    s_is.src_w         = src_w;
+    s_is.src_h         = src_h;
+    s_is.bpp           = bpp;
+    s_is.scale         = scale;
+    s_is.src_row_bytes = src_row_bytes;
+    s_is.row_bytes     = row_bytes;
+    s_is.out_w         = out_w;
+    s_is.out_h         = out_h;
+    s_is.out_len       = out_len;
+    s_is.slot          = slot;
+    s_is.slot_off      = slot_off;
+    s_is.nblk          = nblk;
+    s_is.k             = 0u;
+    s_is.topdown       = topdown;
+    s_is.blk_first     = topdown ? 0u : (nblk - 1u);
+    s_is.bdir          = topdown ? 1 : -1;
+    s_is.cur           = 0;
+    s_is.seeked        = 0;
+    return IMG_RUNNING;
+}
+
+static uint32_t bmp_finish(void);
+
+static uint32_t bmp_step(void)
+{
+    uint32_t k = s_is.k;
+    uint32_t blk, bstart, bend, r0, r1, nrows, ri, i;
+    int      q;
+    FSIZE_t  cur = s_is.cur;
+    int      seeked = s_is.seeked;
+
+    if (k >= s_is.nblk) { return bmp_finish(); }
+
     g_img_step = STEP_IMPORT;
 
-    /* ★把"退出映射"挪到写循环之外★
-     * 之前是让 qspi_write 内部（ensure_indirect）自己去退，结果导入必然在
-     * STEP_IMPORT 上返回 QSPI_ERR_COMM；而同样的写操作放在分步诊断里每步都成功。
-     * 差别就在于：这里是**紧接着一次 4 KB 的 XIP memcpy + 几百次 f_read** 之后
-     * 才第一次退出映射。先把映射显式退掉、并做一次探测读，把"模式切换"这个
-     * 动作与"批量写"分开（诊断记录见 g_img_qdiag[3]/[4]）。 */
-    {
-        int q = qspi_exit_mmap();
-        g_img_qdiag[3] = (uint32_t)q;
-        q = qspi_read(s_line, IMG_DATA_ADDR + slot_off, 256u);   /* 探测读 */
-        g_img_qdiag[4] = (uint32_t)q;
-    }
+    /* 显式退映射 + 探测读：老实现踩过"刚做过大量 XIP 读就直接让 qspi_write
+     * 内部退映射 ⇒ 命令超时"，这里每拍都按同样安全序列来。 */
+    q = qspi_exit_mmap();
+    g_img_qdiag[3] = (uint32_t)q;
+    if (q == QSPI_OK) { q = qspi_read(s_line, IMG_DATA_ADDR + s_is.slot_off, 256u); }
+    g_img_qdiag[4] = (uint32_t)q;
 
-    {
-        uint32_t blk_first = topdown ? 0u : (nblk - 1u);
-        int      bdir      = topdown ? 1 : -1;
-        FSIZE_t  cur       = 0;                       /* 当前文件读位置 */
-        int      seeked    = 0;
+    blk    = s_is.blk_first + (uint32_t)((int)k * s_is.bdir);
+    bstart = blk * IMG_BLK;
+    bend   = bstart + IMG_BLK;
+    if (bend > s_is.out_len) { bend = s_is.out_len; }
+    r0    = bstart / s_is.row_bytes;
+    r1    = (bend - 1u) / s_is.row_bytes;
+    nrows = r1 - r0 + 1u;
 
-        for (k = 0u; k < nblk; k++)
+    for (ri = 0u; ri < nrows; ri++)
+    {
+        uint32_t r        = s_is.topdown ? (r0 + ri) : (r1 - ri);
+        uint32_t rowbyte0 = r * s_is.row_bytes;
+        uint32_t lo       = (bstart > rowbyte0) ? bstart : rowbyte0;
+        uint32_t hi       = (bend < (rowbyte0 + s_is.row_bytes))
+                            ? bend : (rowbyte0 + s_is.row_bytes);
+        uint32_t c0       = (lo - rowbyte0) / 2u;
+        uint32_t nc       = (hi - lo) / 2u;
+        uint32_t src_row  = s_is.topdown ? (r * s_is.scale)
+                                         : ((s_is.src_h - 1u) - r * s_is.scale);
+        FSIZE_t  want     = (FSIZE_t)s_is.offbits +
+                            (FSIZE_t)src_row * (FSIZE_t)s_is.src_row_bytes;
+        UINT    br = 0;
+        FRESULT fr;
+
+        if ((!seeked) || (want != cur))
         {
-            uint32_t blk    = blk_first + (uint32_t)((int)k * bdir);
-            uint32_t bstart = blk * IMG_BLK;
-            uint32_t bend   = bstart + IMG_BLK;
-            uint32_t r0, r1, nrows, ri;
-
-            if (bend > out_len) { bend = out_len; }
-            r0    = bstart / row_bytes;
-            r1    = (bend - 1u) / row_bytes;
-            nrows = r1 - r0 + 1u;
-
-            for (ri = 0u; ri < nrows; ri++)
+            fr = f_lseek(&s_fil, want);
+            g_img_fs_rc = (uint32_t)fr;
+            if (fr != FR_OK)
             {
-                /* 行方向同样为"源行递增"服务：bottom-up 时 r 从 r1 递减到 r0 */
-                uint32_t r         = topdown ? (r0 + ri) : (r1 - ri);
-                uint32_t rowbyte0  = r * row_bytes;
-                uint32_t lo        = (bstart > rowbyte0) ? bstart : rowbyte0;
-                uint32_t hi        = (bend < (rowbyte0 + row_bytes))
-                                     ? bend : (rowbyte0 + row_bytes);
-                uint32_t c0        = (lo - rowbyte0) / 2u;
-                uint32_t nc        = (hi - lo) / 2u;
-                uint32_t src_row   = topdown ? (r * scale)
-                                             : ((src_h - 1u) - r * scale);
-                FSIZE_t  want      = (FSIZE_t)offbits +
-                                     (FSIZE_t)src_row * (FSIZE_t)src_row_bytes;
-
-                if ((!seeked) || (want != cur))
-                {
-                    fr = f_lseek(&s_fil, want);
-                    g_img_fs_rc = (uint32_t)fr;
-                    if (fr != FR_OK) { (void)f_close(&s_fil); return RC_READ_ROW; }
-                    seeked = 1;
-                }
-                fr = f_read(&s_fil, s_line, src_row_bytes, &br);
-                g_img_fs_rc = (uint32_t)fr;
-                if ((fr != FR_OK) || (br != src_row_bytes))
-                {
-                    (void)f_close(&s_fil);
-                    return RC_READ_ROW;
-                }
-                cur = want + (FSIZE_t)src_row_bytes;
-
-                for (i = 0u; i < nc; i++)
-                {
-                    uint32_t   x  = c0 + i;
-                    uint32_t   sx = x * scale;
-                    uint16_t   v;
-                    uint8_t   *d  = &s_blk[(lo - bstart) + (i * 2u)];
-
-                    if (bpp == 24u) { v = px_to_565(&s_line[sx * 3u], 24u); }
-                    else            { v = px_to_565(&s_line[sx * 2u], 16u); }
-                    d[0] = (uint8_t)(v & 0xFFu);          /* 小端：MCU 读出来即正确 u16 */
-                    d[1] = (uint8_t)((v >> 8) & 0xFFu);
-                }
+                (void)f_close(&s_fil);
+                (void)qspi_enter_mmap();
+                return RC_READ_ROW;
             }
+            seeked = 1;
+        }
+        fr = f_read(&s_fil, s_line, s_is.src_row_bytes, &br);
+        g_img_fs_rc = (uint32_t)fr;
+        if ((fr != FR_OK) || (br != s_is.src_row_bytes))
+        {
+            (void)f_close(&s_fil);
+            (void)qspi_enter_mmap();
+            return RC_READ_ROW;
+        }
+        cur = want + (FSIZE_t)s_is.src_row_bytes;
 
-            {
-                int q = qspi_write(s_blk, IMG_DATA_ADDR + slot_off + bstart,
-                                   bend - bstart);
-                g_img_qspi_rc = (uint32_t)q;
-                if (q != QSPI_OK)
-                {
-                    /* 记下失败发生在第几个块、写的哪个地址 */
-                    g_img_qdiag[0] = k;
-                    g_img_qdiag[1] = (uint32_t)q;
-                    g_img_qdiag[2] = IMG_DATA_ADDR + slot_off + bstart;
-                    (void)qspi_enter_mmap();
-                    (void)f_close(&s_fil);
-                    return RC_QSPI;
-                }
-                g_img_qdiag[0] = k + 1u;      /* 已成功写入的块数 */
-            }
+        for (i = 0u; i < nc; i++)
+        {
+            uint32_t   x  = c0 + i;
+            uint32_t   sx = x * s_is.scale;
+            uint16_t   v;
+            uint8_t   *d  = &s_blk[(lo - bstart) + (i * 2u)];
+
+            if (s_is.bpp == 24u) { v = px_to_565(&s_line[sx * 3u], 24u); }
+            else                 { v = px_to_565(&s_line[sx * 2u], 16u); }
+            d[0] = (uint8_t)(v & 0xFFu);
+            d[1] = (uint8_t)((v >> 8) & 0xFFu);
         }
     }
+    s_is.cur    = cur;
+    s_is.seeked = seeked;
+
+    q = qspi_write(s_blk, IMG_DATA_ADDR + s_is.slot_off + bstart, bend - bstart);
+    g_img_qspi_rc = (uint32_t)q;
+    if (q != QSPI_OK)
+    {
+        g_img_qdiag[0] = k;
+        g_img_qdiag[1] = (uint32_t)q;
+        g_img_qdiag[2] = IMG_DATA_ADDR + s_is.slot_off + bstart;
+        (void)qspi_enter_mmap();
+        (void)f_close(&s_fil);
+        return RC_QSPI;
+    }
+    g_img_qdiag[0] = k + 1u;
+    s_is.k = k + 1u;
+    (void)qspi_enter_mmap();
+    return IMG_RUNNING;
+}
+
+static uint32_t bmp_finish(void)
+{
+    uint8_t e[IMG_ENTRY_BYTES];
+    int q;
+
     (void)f_close(&s_fil);
 
-    /* ---- 7) 写索引条目 ---- */
     g_img_step = STEP_INDEX;
     {
-        uint8_t e[IMG_ENTRY_BYTES];
-        int     q;
-
-        memset(e, 0, sizeof(e));
-        wr16(e + 0u,  IMG_MAGIC);
-        wr16(e + 2u,  IMG_FLAG_VALID);
-        wr32(e + 4u,  slot_off);
-        wr32(e + 8u,  out_len);
-        wr16(e + 12u, (uint16_t)out_w);
-        wr16(e + 14u, (uint16_t)out_h);
-
-        q = qspi_write(e, IMG_IDX_ADDR + slot * IMG_ENTRY_BYTES, IMG_ENTRY_BYTES);
-        g_img_qspi_rc = (uint32_t)q;
-        if (q != QSPI_OK) { return RC_QSPI; }
+        int rq = qspi_exit_mmap();
+        if (rq == QSPI_OK)
+        {
+            (void)qspi_read(s_line, IMG_DATA_ADDR + s_is.slot_off, 256u);
+        }
     }
 
-    /* ★★ 写完必须**立刻**回到映射模式 ★★
-     * qspi_write 内部会退出映射（ensure_indirect），而且**不会自己恢复** ——
-     * 只有 qspi_erase_sector 会"擦完再把映射打开"。
-     * 在 indirect 模式下读 XIP 窗口会触发**精确 BusFault**：
-     *   实测 g_fault.kind=1(HardFault)、CFSR=0x8200(PRECISERR+BFARVALID)、
-     *   BFAR=0x90010000 —— 正是下面 used_bytes() 要读的索引区 XIP 地址。
-     *   此前"退出映射后读一次 XIP 没事"是**假阴性**：只读 1 次侥幸没挂，
-     *   读 256 次（扫描索引）必挂。
-     * ⇒ 这条规矩是硬的：**任何 indirect 写之后、下一次 XIP 读之前，必须 enter_mmap**。 */
+    memset(e, 0, sizeof(e));
+    wr16(e + 0u,  IMG_MAGIC);
+    wr16(e + 2u,  IMG_FLAG_VALID);
+    wr32(e + 4u,  s_is.slot_off);
+    wr32(e + 8u,  s_is.out_len);
+    wr16(e + 12u, (uint16_t)s_is.out_w);
+    wr16(e + 14u, (uint16_t)s_is.out_h);
+
+    q = qspi_write(e, IMG_IDX_ADDR + s_is.slot * IMG_ENTRY_BYTES, IMG_ENTRY_BYTES);
+    g_img_qspi_rc = (uint32_t)q;
+    if (q != QSPI_OK) { (void)qspi_enter_mmap(); return RC_QSPI; }
+
     (void)qspi_enter_mmap();
 
-    /* ★ 导入去重（2026-10-18）：同一张图再导一次不再新增条目。
-     * 判据与取舍见 find_duplicate_of() 的说明。命中就撤销刚写的这条索引 ——
-     * 只清 VALID 位，数据区空洞留给下一次导入复用，不浪费空间。 */
-    if (find_duplicate_of(slot, slot_off, out_len, out_w, out_h) != 0)
+    if (find_duplicate_of(s_is.slot, s_is.slot_off, s_is.out_len,
+                          s_is.out_w, s_is.out_h) != 0)
     {
-        (void)img_store_delete(slot);
+        (void)img_store_delete(s_is.slot);
         g_img_dup_skip++;
         g_img_used = used_bytes();
-        g_img_slot = slot;
+        g_img_slot = s_is.slot;
         return RC_DUP;
     }
-
     g_img_used = used_bytes();
     return 0u;
 }
@@ -897,6 +938,7 @@ static uint8_t s_jyuv[JPEG_YUV_MAX];         /* 输出：硬件吐出的一块 Y
 typedef struct
 {
     FIL      f;
+    int      file_open;
     int      eof;          /* 文件已读完 */
     uint32_t w, h;
     uint32_t sub;          /* JPEG_SUB_* */
@@ -904,11 +946,22 @@ typedef struct
     uint32_t mcu_w;        /* 一个 MCU 的像素宽（420/422 = 16，444 = 8） */
     uint32_t per_mcu;      /* 一个 MCU 的字节数（420 = 384，422 = 256，444 = 192） */
     uint32_t yuv_size;
+    uint32_t slot;         /* 槽位号 */
     uint32_t slot_off;     /* W25 数据区偏移（相对 IMG_DATA_ADDR） */
+    uint32_t out_len;      /* 输出字节数 = w*h*2 */
     uint32_t written;      /* 已写入 W25 的字节数 */
-    uint32_t row;          /* 已输出到第几行（0-based） */
+    volatile uint32_t row; /* 已输出到第几行（0-based；ISR 回调读它做首块诊断）*/
     uint32_t blk_n;        /* s_blk 里攒的字节数（复用 BMP 导入那块 4 KB） */
     int      qspi_err;
+    /* ---- 分片状态（P1-1）---- */
+    uint32_t inited;       /* 1 = JPEG 句柄与中断已启用 */
+    volatile uint32_t paused_in;    /* 1 = 输入被暂停，等主循环补数据 */
+    volatile uint32_t paused_out;   /* 1 = 输出块就绪，等主循环消费 s_jyuv */
+    uint32_t yrow;         /* 当前 s_jyuv 块内已处理到第几行 */
+    uint32_t final_stage;  /* 收尾阶段（0 = 还没收尾准备）*/
+    uint32_t slice_flushed;/* 本拍是否已做过一次 QSPI 写 */
+    uint32_t t_start;      /* 解码起点（超时判据，DWT）*/
+    uint32_t hs_dec;       /* HAL_JPEG_Init / Decode_IT 返回值留证 */
 } JpegCtx;
 
 static JpegCtx s_j;
@@ -974,6 +1027,28 @@ static uint16_t jpeg_yuv_px(int y, int cb, int cr)
     return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 }
 
+/* 把 s_blk 里的 n 字节写进 W25（每次写前退映射 + 探测读，同 BMP）。 */
+static int jpeg_flush(uint32_t n)
+{
+    int q;
+
+    (void)qspi_exit_mmap();
+    (void)qspi_read(s_line, IMG_DATA_ADDR + s_j.slot_off + s_j.written, 256u);
+
+    q = qspi_write(s_blk, IMG_DATA_ADDR + s_j.slot_off + s_j.written, n);
+    g_img_qspi_rc = (uint32_t)q;
+    if (q != QSPI_OK)
+    {
+        s_j.qspi_err   = q;
+        g_img_qdiag[1] = (uint32_t)q;
+        g_img_qdiag[2] = IMG_DATA_ADDR + s_j.slot_off + s_j.written;
+        return -1;
+    }
+    s_j.written += n;
+    s_j.blk_n    = 0u;
+    return 0;
+}
+
 /* 把 nbytes 追加进 s_blk，攒满 4 KB 就写一次 W25。
  * 返回 0 = 正常；非 0 = QSPI 写失败（s_j.qspi_err 里也记一份）。 */
 static int jpeg_emit(const uint8_t* src, uint32_t nbytes)
@@ -992,18 +1067,8 @@ static int jpeg_emit(const uint8_t* src, uint32_t nbytes)
 
         if (s_j.blk_n >= IMG_BLK)
         {
-            int q = qspi_write(s_blk, IMG_DATA_ADDR + s_j.slot_off + s_j.written,
-                               IMG_BLK);
-            g_img_qspi_rc = (uint32_t)q;
-            if (q != QSPI_OK)
-            {
-                s_j.qspi_err  = q;
-                g_img_qdiag[1] = (uint32_t)q;
-                g_img_qdiag[2] = IMG_DATA_ADDR + s_j.slot_off + s_j.written;
-                return -1;
-            }
-            s_j.written += IMG_BLK;
-            s_j.blk_n    = 0u;
+            if (jpeg_flush(IMG_BLK) != 0) { return -1; }
+            s_j.slice_flushed = 1u;
         }
     }
     return 0;
@@ -1062,19 +1127,21 @@ static int chroma_up2(const uint8_t* yuv, int base, int cy, int cx, int r, int x
  *   Y 的 4 块在 MCU 内按 raster 排：左上、右上、左下、右下。
  *   Cb/Cr 各一个 8×8 块，覆盖整个 MCU（4:2:0 是 16×16 ⇒ 每 2×2 取一个）。
  *   ⇒ 取像素要先定位它落在哪个 MCU，再在 MCU 内定位块。 */
-static int jpeg_block_to_rgb(const uint8_t* yuv)
+/* 可恢复的"一块 YUV → 若干行 RGB565"：每拍从 s_j.yrow 继续，处理到本块结束或
+ * 本拍已做过一次 QSPI 写（s_j.slice_flushed=1）为止。返回 0 正常，-1 失败
+ * （QSPI 返回码记在 s_j.qspi_err）。几何与色度上采样逻辑同原 jpeg_block_to_rgb。 */
+static int jpeg_block_rows_slice(const uint8_t* yuv)
 {
     uint32_t w     = s_j.w;
     uint32_t rows  = s_j.blk_h;
-    uint32_t r;
     uint8_t  line[2u * JPEG_MAX_W];
 
     /* 第一块：留一份原始字节（g_jpeg_dbg=1）供脚本对账，并记录 MCU 几何。 */
-    if (s_j.row == 0u)
+    if ((s_j.row == 0u) && (s_j.yrow == 0u))
     {
-        g_jpeg_diag[0] = yuv[0];                       /* MCU0 的 Y 首字节 */
-        g_jpeg_diag[1] = yuv[s_j.per_mcu - 128u];      /* MCU0 的 Cb 首字节 */
-        g_jpeg_diag[2] = yuv[s_j.per_mcu - 64u];       /* MCU0 的 Cr 首字节 */
+        g_jpeg_diag[0] = yuv[0];
+        g_jpeg_diag[1] = yuv[s_j.per_mcu - 128u];
+        g_jpeg_diag[2] = yuv[s_j.per_mcu - 64u];
         g_jpeg_diag[3] = yuv[1];
         g_jpeg_diag[4] = s_j.yuv_size;
         g_jpeg_diag[5] = s_j.per_mcu;
@@ -1086,35 +1153,33 @@ static int jpeg_block_to_rgb(const uint8_t* yuv)
         }
     }
 
-    for (r = 0u; r < rows; r++)
+    while ((s_j.yrow < rows) && (s_j.row < s_j.h))
     {
+        uint32_t r = s_j.yrow;
         uint32_t x;
-        if (s_j.row >= s_j.h) { break; }        /* 最后一块可能超出图像高度 */
 
         for (x = 0u; x < w; x++)
         {
             int      yy, cb, cr;
             uint16_t v;
-            uint32_t mx   = x / s_j.mcu_w;               /* 第几个 MCU（横向） */
+            uint32_t mx   = x / s_j.mcu_w;
             uint32_t base = mx * s_j.per_mcu;
             uint32_t yo, co;
 
             if (s_j.sub == JPEG_SUB_420)
             {
-                /* Y：4 个块，by = 上下、bx = 左右，每块 8×8 */
                 uint32_t bx = (x % 16u) / 8u;
                 uint32_t by = r / 8u;
                 yo = base + (by * 2u + bx) * 64u + (r % 8u) * 8u + (x % 8u);
-                co = base + 256u;                /* Cb 块起始（Cr = +64） */
+                co = base + 256u;
             }
             else if (s_j.sub == JPEG_SUB_422)
             {
-                /* Y：2 个块左右并排，每块 8×8；MCU 是 16 宽 × 8 高 */
                 uint32_t bx = (x % 16u) / 8u;
                 yo = base + bx * 64u + r * 8u + (x % 8u);
-                co = base + 128u;                /* Cb 块起始（Cr = +64） */
+                co = base + 128u;
             }
-            else    /* 4:4:4：MCU 就是 8×8，三分量同样大小 */
+            else
             {
                 yo = base + r * 8u + (x % 8u);
                 co = base + 64u + r * 8u + (x % 8u);
@@ -1122,9 +1187,6 @@ static int jpeg_block_to_rgb(const uint8_t* yuv)
 
             yy = yuv[yo];
 
-            /* 色度上采样：4:2:0 水平+垂直各 2:1，4:2:2 只水平，4:4:4 不需要。
-             * 实测顺序是 Cb 在前、Cr 在后（32×16 纯红：偏移 256 起是 85=Cb、
-             * 320 起是 255=Cr）；万一遇到相反的工具链，用 g_jpeg_swap 翻。 */
             if (s_j.sub == JPEG_SUB_420)
             {
                 int cx = (int)((x % 16u) / 2u);
@@ -1145,12 +1207,14 @@ static int jpeg_block_to_rgb(const uint8_t* yuv)
             if (g_jpeg_swap != 0u) { int t = cb; cb = cr; cr = t; }
 
             v = jpeg_yuv_px(yy, cb, cr);
-            line[2u * x]     = (uint8_t)(v & 0xFFu);
+            line[2u * x]      = (uint8_t)(v & 0xFFu);
             line[2u * x + 1u] = (uint8_t)((v >> 8) & 0xFFu);
         }
 
         if (jpeg_emit(line, w * 2u) != 0) { return -1; }
+        s_j.yrow++;
         s_j.row++;
+        if (s_j.slice_flushed != 0u) { break; }
     }
     return 0;
 }
@@ -1206,27 +1270,14 @@ static uint32_t jpeg_read_aligned(void)
 
 void HAL_JPEG_GetDataCallback(JPEG_HandleTypeDef* hjpeg, uint32_t NbDecodedData)
 {
-    UINT    br = 0u;
-    FRESULT fr;
-
     (void)NbDecodedData;
     g_jpeg_trace[1]++;
 
-    if (s_j.eof)
-    {
-        /* 长度 0 = 没有更多输入，HAL 会结束解码 */
-        HAL_JPEG_ConfigInputBuffer(hjpeg, s_jin, 0u);
-        return;
-    }
-
-    br = jpeg_read_aligned();          /* 4 字节对齐、不丢尾（见函数头注释） */
-    if (br == 0u)
-    {
-        s_j.eof = 1;
-        HAL_JPEG_ConfigInputBuffer(hjpeg, s_jin, 0u);
-        return;
-    }
-    HAL_JPEG_ConfigInputBuffer(hjpeg, s_jin, br);
+    /* 分片后主循环仍在跑：不在 ISR 里做 FatFs 读（会和 UI/蓝牙/文件访问并发，
+     * FatFs 不可重入）。暂停输入中断，由 jpeg_step 在主循环上下文补下一块
+     * （jpeg_read_aligned）。 */
+    s_j.paused_in = 1u;
+    (void)HAL_JPEG_Pause(hjpeg, JPEG_PAUSE_RESUME_INPUT);
 }
 
 void HAL_JPEG_DataReadyCallback(JPEG_HandleTypeDef* hjpeg, uint8_t* pDataOut,
@@ -1238,13 +1289,10 @@ void HAL_JPEG_DataReadyCallback(JPEG_HandleTypeDef* hjpeg, uint8_t* pDataOut,
     g_jpeg_trace[2]++;
     if (s_j.row == 0u) { g_jpeg_diag[7] = OutDataLength; }  /* 首块实际产出 */
 
-    if (jpeg_block_to_rgb(s_jyuv) != 0)
-    {
-        /* 写失败：把输入也断掉，让解码尽快收尾（错误已记在 s_j.qspi_err） */
-        s_j.eof = 1;
-        HAL_JPEG_ConfigInputBuffer(hjpeg, s_jin, 0u);
-    }
-    HAL_JPEG_ConfigOutputBuffer(hjpeg, s_jyuv, s_j.yuv_size);
+    /* 不在 ISR 里转码/写 QSPI（一次扇区擦写 ~45 ms，会卡死中断与主循环）：
+     * 暂停输出 FIFO，把 s_jyuv 交给 jpeg_step 在主循环里分片消费。 */
+    s_j.paused_out = 1u;
+    (void)HAL_JPEG_Pause(hjpeg, JPEG_PAUSE_RESUME_OUTPUT);
 }
 
 /* ---- 自己解析 JPEG 头（SOF0/1/2）拿宽高与采样 ----
@@ -1303,18 +1351,51 @@ static int jpeg_probe_header(const uint8_t* b, uint32_t n,
     return -1;
 }
 
-static uint32_t import_jpeg(void)
+/* ---- JPEG 导入状态机（P1-1，2026-12-16）----
+ * 原 import_jpeg() 在 HAL 中断回调里直接转码并 qspi_write（一次扇区擦写 ~45 ms
+ * 发生在 ISR 里！），主循环在等待循环里被打死 1.5 s+。
+ * 拆成：
+ *   jpeg_begin()   —— 开文件/解头/分配槽位/启动 HAL_JPEG_Decode_IT；
+ *   jpeg_step()    —— 每拍只推进一步：补一块输入 / 转一块输出的一部分（最多一次
+ *                     QSPI 写）/ 等中断 / 收尾；
+ *   jpeg_finalize()—— 校验字节数、写索引、去重。
+ * ISR 只置标志 + HAL_JPEG_Pause，不碰 FatFs/QSPI/大计算。 */
+
+static void jpeg_close_file(void)
+{
+    if (s_j.file_open != 0)
+    {
+        s_j.file_open = 0;
+        (void)f_close(&s_j.f);
+    }
+}
+
+static uint32_t jpeg_fail(uint32_t rc)
+{
+    if (s_j.inited != 0u)
+    {
+        s_j.inited = 0u;
+        HAL_NVIC_DisableIRQ(JPEG_IRQn);
+        (void)HAL_JPEG_DeInit(&s_hjpeg);
+    }
+    jpeg_close_file();
+    s_j.paused_in  = 0u;
+    s_j.paused_out = 0u;
+    (void)qspi_enter_mmap();
+    return rc;
+}
+
+static uint32_t jpeg_finalize(void);
+
+static uint32_t jpeg_begin(void)
 {
     FRESULT fr;
     UINT    br = 0u;
     uint32_t out_w, out_h, out_len, used, slot, slot_off;
-    JPEG_HandleTypeDef hj;
-    HAL_StatusTypeDef  hs;
+    HAL_StatusTypeDef hs, dit;
 
-    /* ⚠ s_j 里含 FIL：必须在 f_open **之前**清零 —— 放到 f_open 之后会把刚打开的
-     * 文件对象清成 0，实测症状是回调里 f_read 返回 FR_INVALID_OBJECT(9)，
-     * 解码只走了 3 块（48 行）就因输入断流收尾（2026-10-09 踩到）。 */
     memset(&s_j, 0, sizeof(s_j));
+    s_j.t_start = DWT->CYCCNT;
 
     /* ---- 1) 挂载 + 打开 ---- */
     g_img_step = STEP_MOUNT;
@@ -1325,235 +1406,279 @@ static uint32_t import_jpeg(void)
     fr = f_open(&s_j.f, g_img_path, FA_READ);
     g_img_fs_rc = (uint32_t)fr;
     if (fr != FR_OK) { return RC_OPEN; }
+    s_j.file_open = 1;
 
     /* ---- 2) 读开头一段解析头 ---- */
     g_img_step = STEP_HDR;
-    br = jpeg_read_aligned();          /* 同样要对齐：HAL 会截掉不足 4 的尾巴 */
+    br = jpeg_read_aligned();
     if ((g_img_fs_rc != 0u) || (br < 64u))
     {
-        (void)f_close(&s_j.f);
+        jpeg_close_file();
         return RC_READ_HDR;
     }
 
-    /* 头这一段已经读走了，回调从当前文件位置继续读 ⇒ s_j.eof 保持 0。
-     * （s_j.f 此时是有效的打开状态，不要再去动它。） */
     g_img_step = STEP_PARSE;
     if (jpeg_probe_header(s_jin, br, &out_w, &out_h, &s_j.sub) != 0)
     {
-        (void)f_close(&s_j.f);
-        return RC_NOT_BMP;             /* 复用"格式不对"的返回码 */
+        jpeg_close_file();
+        return RC_NOT_BMP;
     }
     if ((out_w == 0u) || (out_h == 0u) || (out_w > JPEG_MAX_W) || (out_h > JPEG_MAX_H))
     {
-        (void)f_close(&s_j.f);
-        return RC_TOO_WIDE;            /* 超尺寸：硬件不能缩放，直接拒绝 */
+        jpeg_close_file();
+        return RC_TOO_WIDE;
     }
 
     s_j.w = out_w;
     s_j.h = out_h;
 
-    /* ★ 一块的大小要按 **MCU 对齐后的宽度** 算，不是图像宽度（2026-10-09 实测）：
-     * 32×16 的 4:2:0 图只有 2 个 MCU（16×16 各一个），硬件吐出 768 字节，布局是
-     *   MCU0: Y 4 块(256) + Cb(64) + Cr(64) = 384   MCU1: 同
-     * 若宽不是 16 的倍数（如 284 → 18 个 MCU = 288 像素），按 24×w 算会**算小**，
-     * 缓冲一满 HAL 就回调，剩下的还留在 FIFO ⇒ 块边界错位、画面花。 */
     if (s_j.sub == JPEG_SUB_422)
     {
-        s_j.blk_h    = 8u;
-        s_j.mcu_w    = 16u;
-        s_j.per_mcu  = 256u;                 /* Y 2 块(128) + Cb(64) + Cr(64) */
+        s_j.blk_h   = 8u;
+        s_j.mcu_w   = 16u;
+        s_j.per_mcu = 256u;
     }
     else if (s_j.sub == JPEG_SUB_420)
     {
-        s_j.blk_h    = 16u;
-        s_j.mcu_w    = 16u;
-        s_j.per_mcu  = 384u;                 /* Y 4 块(256) + Cb(64) + Cr(64) */
+        s_j.blk_h   = 16u;
+        s_j.mcu_w   = 16u;
+        s_j.per_mcu = 384u;
     }
     else
     {
-        s_j.blk_h    = 8u;
-        s_j.mcu_w    = 8u;
-        s_j.per_mcu  = 192u;                 /* Y(64) + Cb(64) + Cr(64) */
+        s_j.blk_h   = 8u;
+        s_j.mcu_w   = 8u;
+        s_j.per_mcu = 192u;
     }
     s_j.yuv_size = ((out_w + s_j.mcu_w - 1u) / s_j.mcu_w) * s_j.per_mcu;
     if (s_j.yuv_size > JPEG_YUV_MAX)
     {
-        (void)f_close(&s_j.f);
+        jpeg_close_file();
         return RC_TOO_WIDE;
     }
 
     out_len = out_w * out_h * 2u;
+    s_j.out_len = out_len;
     g_img_src_w  = out_w;
     g_img_src_h  = out_h;
-    g_img_bpp    = 24u;                /* 源是 YCbCr，这里只作标记 */
+    g_img_bpp    = 24u;
     g_img_out_w  = out_w;
     g_img_out_h  = out_h;
     g_img_out_bytes = out_len;
 
-    /* ---- 3) 分配槽位（与 BMP 同一套：整段索引拷进 s_blk 再扫）---- */
+    /* ---- 3) 分配槽位（同 BMP：整段索引拷进 s_blk 在 RAM 上扫）---- */
     g_img_step = STEP_ALLOC;
     memcpy(s_blk, (const void *)XIP_PTR(IMG_IDX_ADDR), IMG_BLK);
     __DSB();
     __ISB();
-    /* 同 BMP：空洞优先分配（used = 本张要写到的起点），见 idx_alloc_in 注释 */
     used = idx_alloc_in(s_blk, out_len);
-    if (used == 0xFFFFFFFFu)
-    {
-        (void)f_close(&s_j.f);
-        return RC_NO_SPACE;
-    }
+    if (used == 0xFFFFFFFFu) { jpeg_close_file(); return RC_NO_SPACE; }
     for (slot = 0u; slot < IMG_MAX_SLOTS; slot++)
     {
-        const uint8_t* e = s_blk + slot * IMG_ENTRY_BYTES;
+        const uint8_t *e = s_blk + slot * IMG_ENTRY_BYTES;
         if (!((rd16(e) == IMG_MAGIC) && ((rd16(e + 2u) & IMG_FLAG_VALID) != 0u)))
         {
             break;
         }
     }
-    if (slot >= IMG_MAX_SLOTS)
-    {
-        (void)f_close(&s_j.f);
-        return RC_NO_SLOT;
-    }
+    if (slot >= IMG_MAX_SLOTS) { jpeg_close_file(); return RC_NO_SLOT; }
     slot_off = used;
     g_img_slot = slot;
-
-    /* ---- 4) 解码：退出映射 → 解码（回调里流式写 W25）---- */
-    g_img_step = STEP_IMPORT;
-
+    s_j.slot     = slot;
     s_j.slot_off = slot_off;
-    s_j.written  = 0u;
-    s_j.row      = 0u;
-    s_j.blk_n    = 0u;
-    s_j.qspi_err = 0;
-    s_j.eof      = 0;                  /* 允许回调继续读文件（头之后的数据） */
 
+    /* 与老实现一致：进解码前先显式退映射 + 探测读一次（留证 qdiag[3]/[4]），
+     * 随后立刻恢复映射——分片期间每拍返回时 XIP 必须可用。 */
+    g_img_step = STEP_IMPORT;
     {
         int q = qspi_exit_mmap();
         g_img_qdiag[3] = (uint32_t)q;
-        q = qspi_read(s_line, IMG_DATA_ADDR + slot_off, 256u);   /* 探测读 */
+        if (q == QSPI_OK) { q = qspi_read(s_line, IMG_DATA_ADDR + slot_off, 256u); }
         g_img_qdiag[4] = (uint32_t)q;
+        (void)qspi_enter_mmap();
     }
 
-    /* 时钟要在 HAL_JPEG_Init 之前开（库不会自己开 AHB3 的 JPGDECEN） */
     __HAL_RCC_JPGDECEN_CLK_ENABLE();
-
     memset(&s_hjpeg, 0, sizeof(s_hjpeg));
     s_hjpeg.Instance = JPEG;
     hs = HAL_JPEG_Init(&s_hjpeg);
-
-    g_jpeg_trace[7] = (uint32_t)hs;      /* 低 8 位 = HAL_JPEG_Init 的返回值 */
-
-    if (hs == HAL_OK)
+    g_jpeg_trace[7] = (uint32_t)hs;
+    s_j.hs_dec = (uint32_t)hs;
+    if (hs != HAL_OK)
     {
-        uint32_t sr_acc = 0u, cr_acc = 0u;
-        HAL_StatusTypeDef dit;
-
-        s_jpeg_done = 0;
-        HAL_NVIC_SetPriority(JPEG_IRQn, 5u, 0u);
-        HAL_NVIC_EnableIRQ(JPEG_IRQn);
-
-        dit = HAL_JPEG_Decode_IT(&s_hjpeg, s_jin, br, s_jyuv, s_j.yuv_size);
-        g_jpeg_trace[7] |= ((uint32_t)dit << 8);
-
-        if (dit == HAL_OK)
-        {
-            /* 中断里搬数据，这里只等完工（导入本来就是独占操作，阻塞无妨）。
-             * 上限 1 秒（DWT @400 MHz）：超时就当失败，绝不死等。 */
-            uint32_t t0 = DWT->CYCCNT;
-            while ((s_jpeg_done == 0) && ((DWT->CYCCNT - t0) < 400000000u))
-            {
-                sr_acc |= JPEG->SR;
-                cr_acc |= JPEG->CR;
-            }
-        }
-        g_jpeg_trace[4] = sr_acc;
-        g_img_qdiag[0]  = cr_acc;
-        HAL_NVIC_DisableIRQ(JPEG_IRQn);
-        if (s_jpeg_done <= 0) { hs = HAL_TIMEOUT; }
-    }
-    g_jpeg_trace[5] = (uint32_t)s_hjpeg.State;
-    g_jpeg_trace[6] = (uint32_t)s_hjpeg.ErrorCode;
-    g_img_qdiag[5] = (uint32_t)hs;      /* HAL 返回值只作诊断，成败看数据量 */
-    g_img_qdiag[7] = (uint32_t)s_jpeg_done;
-    (void)HAL_JPEG_DeInit(&s_hjpeg);
-    (void)f_close(&s_j.f);
-
-    /* ⚠ HAL 收尾时**不会**为最后一块触发 DataReady：
-     * 实测 180 行（4:2:0，11 块 = 176 行 + 最后 4 行）只出来了 176 行，
-     * 差的就是不足整块的尾巴 ⇒ 解码返回后手动把缓冲里的残留再处理一次。
-     * jpeg_block_to_rgb 内部有 `row >= h 就停`，所以只会补上缺的那几行。 */
-    if (s_j.row < s_j.h)
-    {
-        (void)jpeg_block_to_rgb(s_jyuv);
+        g_img_qdiag[5]  = (uint32_t)hs;
+        g_jpeg_trace[5] = (uint32_t)s_hjpeg.State;
+        g_jpeg_trace[6] = (uint32_t)s_hjpeg.ErrorCode;
+        jpeg_close_file();
+        return RC_JPEG_DEC;
     }
 
-    /* 收尾：把最后不满 4 KB 的尾巴写掉 */
-    if (s_j.blk_n != 0u)
+    s_jpeg_done = 0;
+    HAL_NVIC_SetPriority(JPEG_IRQn, 5u, 0u);
+    HAL_NVIC_EnableIRQ(JPEG_IRQn);
+    s_j.inited = 1u;
+
+    dit = HAL_JPEG_Decode_IT(&s_hjpeg, s_jin, br, s_jyuv, s_j.yuv_size);
+    g_jpeg_trace[7] |= ((uint32_t)dit << 8);
+    if (dit != HAL_OK)
     {
-        int q = qspi_write(s_blk, IMG_DATA_ADDR + slot_off + s_j.written, s_j.blk_n);
-        g_img_qspi_rc = (uint32_t)q;
-        if (q != QSPI_OK)
+        g_img_qdiag[5] = (uint32_t)dit;
+        return jpeg_fail(RC_JPEG_DEC);
+    }
+    return IMG_RUNNING;
+}
+
+static uint32_t jpeg_step(void)
+{
+    /* ---- 0) 超时兜底（墙钟 8 s；分片期间会插渲染/触摸，留足余量）---- */
+    if ((DWT->CYCCNT - s_j.t_start) > (8u * IMG_CYC_PER_MS * 1000u))
+    {
+        return jpeg_fail(RC_JPEG_DEC);
+    }
+
+    /* ---- 1) 输入被暂停：在主循环上下文补下一块（FatFs 只在主循环用）---- */
+    if (s_j.paused_in != 0u)
+    {
+        s_j.paused_in = 0u;
+        if (s_j.eof != 0)
         {
-            s_j.qspi_err   = q;
-            g_img_qdiag[1] = (uint32_t)q;
+            HAL_JPEG_ConfigInputBuffer(&s_hjpeg, s_jin, 0u);
         }
         else
         {
-            s_j.written += s_j.blk_n;
+            uint32_t br = jpeg_read_aligned();
+            if (br == 0u)
+            {
+                s_j.eof = 1u;
+                HAL_JPEG_ConfigInputBuffer(&s_hjpeg, s_jin, 0u);
+            }
+            else
+            {
+                HAL_JPEG_ConfigInputBuffer(&s_hjpeg, s_jin, br);
+            }
         }
-        s_j.blk_n = 0u;
+        (void)HAL_JPEG_Resume(&s_hjpeg, JPEG_PAUSE_RESUME_INPUT);
+        return IMG_RUNNING;
     }
+
+    /* ---- 2) 输出块就绪：分片转码（每拍最多一次 QSPI 写）---- */
+    if (s_j.paused_out != 0u)
+    {
+        uint32_t rows = s_j.blk_h;
+
+        s_j.slice_flushed = 0u;
+        if (jpeg_block_rows_slice(s_jyuv) != 0)
+        {
+            return jpeg_fail(RC_QSPI);
+        }
+        if ((s_j.row >= s_j.h) || (s_j.yrow >= rows))
+        {
+            s_j.yrow = 0u;
+            s_j.paused_out = 0u;
+            if (s_jpeg_done == 0)
+            {
+                HAL_JPEG_ConfigOutputBuffer(&s_hjpeg, s_jyuv, s_j.yuv_size);
+                (void)HAL_JPEG_Resume(&s_hjpeg, JPEG_PAUSE_RESUME_OUTPUT);
+            }
+        }
+        return IMG_RUNNING;
+    }
+
+    /* ---- 3) 解码进行中（等 JPEG 中断置标志），让出主循环 ---- */
+    if (s_jpeg_done == 0)
+    {
+        return IMG_RUNNING;
+    }
+
+    /* ---- 4) 解码结束：收尾准备只做一次 ---- */
+    if (s_j.final_stage == 0u)
+    {
+        s_j.final_stage = 1u;
+        if (s_j.inited != 0u)
+        {
+            s_j.inited = 0u;
+            HAL_NVIC_DisableIRQ(JPEG_IRQn);
+        }
+        g_jpeg_trace[4] = 0u;
+        g_img_qdiag[0]  = 0u;
+        g_jpeg_trace[5] = (uint32_t)s_hjpeg.State;
+        g_jpeg_trace[6] = (uint32_t)s_hjpeg.ErrorCode;
+        g_img_qdiag[5]  = s_j.hs_dec;
+        g_img_qdiag[7]  = (uint32_t)s_jpeg_done;
+        (void)HAL_JPEG_DeInit(&s_hjpeg);
+        jpeg_close_file();
+
+        /* HAL 收尾时不会为最后"不足整块的尾巴"触发 DataReady（实测）：
+         * 残留数据还在 s_jyuv ⇒ 复用块处理路径补处理（row>=h 自动截断）。 */
+        if ((s_j.row < s_j.h) && (s_j.paused_out == 0u))
+        {
+            s_j.yrow = 0u;
+            s_j.paused_out = 1u;
+        }
+        if (s_j.paused_out != 0u)
+        {
+            return IMG_RUNNING;
+        }
+    }
+
+    /* ---- 5) 写出 s_blk 里剩下不足 4 KB 的尾巴 ---- */
+    if (s_j.blk_n != 0u)
+    {
+        uint32_t n = s_j.blk_n;
+        if (jpeg_flush(n) != 0) { return jpeg_fail(RC_QSPI); }
+        (void)qspi_enter_mmap();
+        return IMG_RUNNING;
+    }
+
+    /* ---- 6) 校验 + 写索引 + 去重 ---- */
+    return jpeg_finalize();
+}
+
+static uint32_t jpeg_finalize(void)
+{
+    uint8_t e[IMG_ENTRY_BYTES];
+    int q;
 
     g_img_step = STEP_INDEX;
     (void)qspi_enter_mmap();
 
     if (s_j.qspi_err != 0) { return RC_QSPI; }
 
-    /* 判据用**数据量**而不是 HAL 返回值：最后一块不触发回调时 HAL 可能返回非 OK，
-     * 但只要写入字节数与头里声明的宽高对得上，就是解码完整了。 */
-    if (s_j.written != out_len)
+    if (s_j.written != s_j.out_len)
     {
         g_img_out_bytes = s_j.written;
         return RC_JPEG_DEC;
     }
-    if (s_j.written != out_len)
+    if (s_j.row != s_j.h)
     {
-        /* 解码出来的行数和头里声明的对不上 ⇒ 多半是截断文件，别写坏索引 */
         g_img_out_bytes = s_j.written;
         return RC_JPEG_SHORT;
     }
 
-    /* ---- 5) 写索引条目 ---- */
-    {
-        uint8_t e[IMG_ENTRY_BYTES];
-        int     q;
+    memset(e, 0, sizeof(e));
+    wr16(e + 0u,  IMG_MAGIC);
+    wr16(e + 2u,  IMG_FLAG_VALID);
+    wr32(e + 4u,  s_j.slot_off);
+    wr32(e + 8u,  s_j.out_len);
+    wr16(e + 12u, (uint16_t)s_j.w);
+    wr16(e + 14u, (uint16_t)s_j.h);
 
-        memset(e, 0, sizeof(e));
-        wr16(e + 0u,  IMG_MAGIC);
-        wr16(e + 2u,  IMG_FLAG_VALID);
-        wr32(e + 4u,  slot_off);
-        wr32(e + 8u,  out_len);
-        wr16(e + 12u, (uint16_t)out_w);
-        wr16(e + 14u, (uint16_t)out_h);
-
-        q = qspi_write(e, IMG_IDX_ADDR + slot * IMG_ENTRY_BYTES, IMG_ENTRY_BYTES);
-        g_img_qspi_rc = (uint32_t)q;
-        if (q != QSPI_OK) { return RC_QSPI; }
-    }
+    (void)qspi_exit_mmap();
+    (void)qspi_read(s_line, IMG_DATA_ADDR + s_j.slot_off, 256u);
+    q = qspi_write(e, IMG_IDX_ADDR + s_j.slot * IMG_ENTRY_BYTES, IMG_ENTRY_BYTES);
+    g_img_qspi_rc = (uint32_t)q;
+    if (q != QSPI_OK) { (void)qspi_enter_mmap(); return RC_QSPI; }
 
     (void)qspi_enter_mmap();
 
-    /* ★ 导入去重（2026-10-18，与 import_bmp 同一条规则，见 find_duplicate_of） */
-    if (find_duplicate_of(slot, slot_off, out_len, out_w, out_h) != 0)
+    if (find_duplicate_of(s_j.slot, s_j.slot_off, s_j.out_len, s_j.w, s_j.h) != 0)
     {
-        (void)img_store_delete(slot);
+        (void)img_store_delete(s_j.slot);
         g_img_dup_skip++;
         g_img_used = used_bytes();
-        g_img_slot = slot;
+        g_img_slot = s_j.slot;
         return RC_DUP;
     }
-
     g_img_used = used_bytes();
     return 0u;
 }
@@ -1682,28 +1807,73 @@ static void run_clear(void)
  * 主循环挂载点
  * =========================================================================== */
 
+static void img_note_slice_cyc(uint32_t cyc)
+{
+    uint32_t ms = cyc / IMG_CYC_PER_MS;
+
+    g_img_slices++;
+    if (cyc > g_img_slice_cyc_max) { g_img_slice_cyc_max = cyc; }
+    if (ms  > g_img_slice_ms_max)  { g_img_slice_ms_max  = ms;  }
+}
+
+static void img_finish(uint32_t rc)
+{
+    g_img_rc  = rc;
+    g_img_cyc = DWT->CYCCNT - s_is.start_cyc;
+    g_img_last_slices = s_is.slices;
+    (void)qspi_enter_mmap();
+    s_is.state  = 0u;
+    g_img_state = 0u;
+    g_img_busy  = 0u;
+    g_img_count = (uint32_t)img_store_count();
+}
+
 void img_store_poll(void)
 {
+    uint32_t t0 = DWT->CYCCNT;
     uint32_t mode = g_img_test;
-    uint32_t c0;
+    uint32_t rc;
 
-    /* ---- SWD 手工触发删除（必须在最前面：下面 mode==0 就直接 return 了）----
-     * 与导入互斥，忙时直接拒绝（和 BoardGallery_Delete 的守卫一致）。
-     * ⚠ 这里调底层 img_store_delete 而不是 BoardGallery_Delete：
-     *   本文件没有 include phone_shell_board.h，那个函数在文件更后面才定义。 */
+    /* ---- 0) 推进中的分片状态机优先：每拍只推进一步 ---- */
+    if (s_is.state != 0u)
+    {
+        s_is.slices++;
+        if (s_is.state == 1u) { rc = bmp_step(); }
+        else                  { rc = jpeg_step(); }
+        (void)qspi_enter_mmap();      /* 兜底：任何路径返回前必须恢复映射 */
+        img_note_slice_cyc(DWT->CYCCNT - t0);
+        if (rc != IMG_RUNNING)
+        {
+            img_finish(rc);
+        }
+        return;
+    }
+
+    /* 空闲且没有新请求：快速返回 */
+    if (g_img_del_req == 0xFFFFFFFFu && mode == 0u) { return; }
+
+    /* ---- SWD 手工删除（同步；忙时拒绝）----
+     * 删除只改写 16 B 索引：一次 qspi_write 至多含一次扇区擦除（~45 ms），
+     * 不再拆状态机（单拍上限已在 g_img_slice_ms_max 留证）。 */
     if (g_img_del_req != 0xFFFFFFFFu)
     {
         uint32_t s = g_img_del_req;
         g_img_del_req = 0xFFFFFFFFu;
 
-        if (g_img_busy != 0u) {
-            g_img_del_rc = 1;                                  /* 导入中：拒绝 */
-        } else if (img_store_delete(s) != 0) {
-            g_img_del_rc = 3;                                  /* flash 写失败 */
-        } else {
+        if (g_img_busy != 0u)
+        {
+            g_img_del_rc = 1;
+        }
+        else if (img_store_delete(s) != 0)
+        {
+            g_img_del_rc = 3;
+        }
+        else
+        {
             g_img_del_rc   = 0;
             g_img_del_next = img_store_next_valid((int)s);
         }
+        img_note_slice_cyc(DWT->CYCCNT - t0);
     }
 
     if (mode == 0u) { return; }
@@ -1716,27 +1886,31 @@ void img_store_poll(void)
     g_img_qspi_rc   = 0u;
     g_img_out_bytes = 0u;
 
-    /* ★独占期：主循环在这期间跳过渲染与触摸（XIP 不可读，见文件头说明） */
-    g_img_busy = 1u;
-    c0 = DWT->CYCCNT;
+    memset(&s_is, 0, sizeof(s_is));
+    s_is.start_cyc = t0;
+    s_is.slices    = 1u;
+    g_img_busy     = 1u;
 
     if (mode == 1u)
     {
-        /* 导入分流：**优先按内容魔数**判 JPEG / BMP，嗅不出来才回退到扩展名。
-         *
-         * ⚠ 为什么改成嗅探优先（2026-10-10）：蓝牙裸流收到的文件扩展名是 `.bin`
-         *   （原始后缀在对端就被丢了，见 sniff_image_kind 的说明）——只看扩展名
-         *   的话，这种文件一律被当成 BMP、里面的 JPEG 必然导入失败。
-         *
-         * ⚠ 回退到扩展名这一支**必须保留**：嗅探只在"文件能打开且至少 2 字节"
-         *   时才有结论，读不了时（比如卡没挂上）要退回老行为，
-         *   这样 tools/img_check.py 原有的 BMP 流程完全不受影响。 */
-        {
-            int kind    = sniff_image_kind(g_img_path);
-            int is_jpeg = (kind < 0) ? (path_is_jpeg(g_img_path) != 0) : (kind == 1);
+        /* 导入分流：优先按内容魔数判 JPEG / BMP，嗅不出才回退扩名（同老实现）。 */
+        int kind    = sniff_image_kind(g_img_path);
+        int is_jpeg = (kind < 0) ? (path_is_jpeg(g_img_path) != 0) : (kind == 1);
 
-            g_img_rc = is_jpeg ? import_jpeg() : import_bmp();
+        if (is_jpeg)
+        {
+            rc = jpeg_begin();
+            if (rc == IMG_RUNNING) { s_is.state = 2u; g_img_state = 2u; }
+            else                   { img_finish(rc); }
         }
+        else
+        {
+            rc = bmp_begin();
+            if (rc == IMG_RUNNING) { s_is.state = 1u; g_img_state = 1u; }
+            else                   { img_finish(rc); }
+        }
+        img_note_slice_cyc(DWT->CYCCNT - t0);
+        return;
     }
     else if (mode == 2u)
     {
@@ -1754,16 +1928,14 @@ void img_store_poll(void)
     }
     else if (mode == 5u)
     {
-        /* 建好 /YMGUI/PIC 与 /YMGUI/NOTE 并扫一次照片分类 —— 验收脚本
-         * （tools/files_check.py）用它准备卡上内容、并核对 g_scan_n。 */
+        /* 建好 /YMGUI/PIC 与 /YMGUI/NOTE 并扫一次照片分类（验收脚本准备内容用）。 */
         (void)img_scan_mkdir(IMG_PIC_DIR);
         (void)img_scan_mkdir(IMG_NOTE_DIR);
         g_img_rc = (uint32_t)img_scan_dir(IMG_PIC_DIR, ".bmp", 1);
     }
     else if (mode == 6u)
     {
-        /* 笔记往返自检：新建一条 → 读回 → 逐字节比对（含中文，验证 UTF-8 原样）。
-         * 判据：g_note_rc == 0、g_note_bytes == 期望长度、g_note_cmp == 0（失配数）。 */
+        /* 笔记往返自检：新建一条 → 读回 → 逐字节比对（含中文，验证 UTF-8 原样）。 */
         static const char s[] = "note-selftest\n中文内容 ABC";
         int idx = BoardNote_Save(-1, s);
         g_note_cmp = 0xFFFFFFFFu;
@@ -1793,12 +1965,7 @@ void img_store_poll(void)
     }
     else if (mode == 7u)
     {
-        /* 删除 g_img_path 指向的文件。
-         * 为什么要有这一条：验收脚本往卡上丢测试文件，跑完必须能收走，
-         * 否则第二次跑时基线里已经有它 ⇒ 判据"条目数 +1"永远达不到
-         * （2026-10-09 实测卡上残留 selftest.bmp 导致 files_check.py 误报 FAIL）。
-         * UI 将来的"删除照片 / 删除笔记"也走这一条。
-         * FR_NO_FILE（文件本就不存在）也算达成目的 —— 删除是幂等操作。 */
+        /* 删除 g_img_path 指向的文件（FR_NO_FILE 也算达成目的，幂等）。 */
         if (fatfs_ensure_mounted() == 0)
         {
             FRESULT fr = f_unlink(g_img_path);
@@ -1815,14 +1982,8 @@ void img_store_poll(void)
         g_img_rc = RC_PARAM;
     }
 
-    g_img_cyc = DWT->CYCCNT - c0;
-
-    /* 兜底：无论上面走了哪条路径、成功还是失败，返回主线程前**必须**回到映射模式。
-     * UI 每帧都要读 XIP（字模 + IME 词典），留在 indirect 模式下读就是 BusFault。 */
-    (void)qspi_enter_mmap();
-
-    g_img_busy  = 0u;
-    g_img_count = (uint32_t)img_store_count();
+    img_note_slice_cyc(DWT->CYCCNT - t0);
+    img_finish(g_img_rc);
 }
 
 /* ===========================================================================
@@ -2251,10 +2412,8 @@ int BoardGallery_Count(void)
 {
     int n;
 
-    /* ⚠ 导入期间（XIP 不可读）不要来问 —— 调用方是 UI 线程，那时已被 g_img_busy
-     * 挡住不渲染；这里再兜一层底，返回 0 让调用方走降级分支。 */
-    if (g_img_busy != 0u) { return 0; }
-
+    /* 分片（P1-1）后：切片之间 XIP 始终映射（每拍返回前已 enter_mmap），只读索引安全；
+     * 写路径 / 需要 s_blk 副本的 FreeBytes 仍由 busy 拦住。 */
     n = img_store_count();
 
     /* 诊断：把"UI 线程这一刻实际读到的索引"留证。
@@ -2277,7 +2436,6 @@ int BoardGallery_Info(int slot, unsigned int *off, unsigned int *len,
 {
     uint32_t o = 0, l = 0, ww = 0, hh = 0;
 
-    if (g_img_busy != 0u) { return 1; }
     if (img_store_slot_info((uint32_t)slot, &o, &l, &ww, &hh) != 0) { return 2; }
     if (off) { *off = o; }
     if (len) { *len = l; }
@@ -2288,7 +2446,6 @@ int BoardGallery_Info(int slot, unsigned int *off, unsigned int *len,
 
 const void *BoardGallery_Pixels(int slot)
 {
-    if (g_img_busy != 0u) { return NULL; }
     return img_store_pixels((uint32_t)slot);
 }
 
@@ -2302,7 +2459,6 @@ const void *BoardGallery_Pixels(int slot)
  *   所以由这一层负责"找下一张"，UI 只管显示。 */
 int BoardGallery_Next(int from)
 {
-    if (g_img_busy != 0u) { return -1; }
     return img_store_next_valid(from);
 }
 

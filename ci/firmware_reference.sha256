@@ -2412,5 +2412,18 @@
 # 宿主 --selftest 0/0；A2 0/0、g_fault=0；files_grid_root.png / files_grid_bt.png 目视通过；
 # 照片页与返回后的根页截图均与改前逐字节同。宿主 UI 13 张哈希不变。
 # 【尺寸】text 1,690,804 → 1,691,484（+680 B）；data/bss 不变；FLASH 1,695,980 B（80.87%）。
-be50b3d463dfdc83e749a3672bd0e46238b1c5679c8179c85d07d1851f935331  ymgui-h743.bin
-fa6640580456283f66c271946ef97894cd020a5ae5057e73a849bb3d0b48866a  ymgui-h743.elf
+# 【2026-12-16 P1-1 图库导入分片化（BMP/JPEG 状态机 + UI 并发）】
+# img_store_poll 不再阻塞整个导入：BMP 每拍写 1 个 4KB 块；JPEG 改为 HAL_JPEG
+# pause/resume（ISR 只置标志，输入补块/输出转码写块都在主循环切片里做）；每拍返回
+# 前 qspi_enter_mmap()，主循环渲染/触摸照常，仅写路径按 busy 拒绝并发。
+# 验收：img_slice_check PASS（192×128 BMP：14 拍、单切片最大 48~57 ms、g_tick_ms_max
+# 50~58 ms、busy_ticks/refr 13/13、像素失配 0、重复导入 rc=17）；img_check / files_check
+# PASS；jpeg_check 240×180 与 284×230 通过、超限 328×200 rc=7；导入期间触摸横滑
+# home_index 0→1（busy_ticks/refr 36/36、slice_max 54 ms）；g_fault=0、g_shell_rc=0。
+# 【尺寸】text 1,691,484 → 1,693,332（+1,848 B）；bss 773,564 → 773,724（+160 B）；
+#          data 4,488 不变；FLASH 1,697,828 B（80.96%）。
+# 【上一版基线（网格，2026-12-16）】
+# be50b3d463dfdc83e749a3672bd0e46238b1c5679c8179c85d07d1851f935331  ymgui-h743.bin
+# fa6640580456283f66c271946ef97894cd020a5ae5057e73a849bb3d0b48866a  ymgui-h743.elf
+21aef5975571b19315aefaabfde775dd8f89f369c98beae7d4e7429ec6eabe8f  ymgui-h743.bin
+668706845db65689713ba6e2ef6b4cb8f9b5f2b52bc7ae77ecf3f081b8c121f9  ymgui-h743.elf
