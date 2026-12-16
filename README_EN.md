@@ -116,4 +116,3 @@ build/        Build artifacts (must be named build, gitignored)
 
 - **Phrase dictionary must be provisioned**: `phrases_xip.bin` is not in the repository; without running `tools/qspi_provision.py`, the IME falls back to single-character candidates.
 - Gallery JPEG only supports ≤320×320 (hardware JPEG has no scaling ⇒ oversized images are rejected; large images must be pre-scaled on the card).
-- Playback rate is suspected to be ~1.17× fast; not yet investigated.

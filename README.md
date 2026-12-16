@@ -116,4 +116,3 @@ build/         构建产物（须叫 build，gitignore）
 
 - **词组词典需灌库**：`phrases_xip.bin` 不在仓库中；未执行 `tools/qspi_provision.py` 时输入法自动退回单字候选。
 - 相册 JPEG 仅支持 ≤320×320（硬件 JPEG 无缩放 ⇒ 超尺寸拒收，大图需先卡上预缩）。
-- 播放速率疑似 1.17× 偏快，尚未定位。

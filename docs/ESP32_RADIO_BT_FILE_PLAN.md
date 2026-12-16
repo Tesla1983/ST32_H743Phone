@@ -1,20 +1,20 @@
 # STM32 控制 ESP32 WiFi/BT 开关 + 蓝牙接收文件 — 可行性报告与实施计划
 
 > 日期：2026-10-10
-> 依据：ESP-IDF v6.0.3 官方 API（`esp_wifi.h` / `esp_bt.h` / `esp_spp.h`）+ 当前两侧工程实际状态
-> 范围：跨仓库。ESP32 固件在 `E:\workbuddy\esp32-com8`；STM32 固件/UI 在 `E:\ymgui-h743`。
+> 依据：ESP32 官方 API（`esp_wifi.h` / `esp_bt.h` / `esp_spp.h`）
+> 范围：跨仓库（ESP32 侧 + STM32 侧）。
 
 ---
 
-## 0. 背景与现状（事实核对）
+## 0. 背景
 
-| 项 | 现状 |
+| 项 | 当时状态 |
 |---|---|
 | 传输层 | SPI1 业务链路已升格（2026-10-10）：STM32(SPI 主) ↔ ESP32(VSPI 从)，64B 全双工事务，`/64`=1.5625 MHz，命令机 + 下行帧均已验证通过 |
 | ESP32 工程 | 仅 WiFi STA 上行（时间/天气/NTP）。**`sdkconfig` 未启用任何蓝牙**（无 `CONFIG_BT_*`）。**ESP32 侧无任何文件系统**（无 SPIFFS/FATFS 分区） |
 | STM32 工程 | 手机 UI；TF 卡 FATFS + 图片/字体管线 + 相册 + 设置页（已有滚动条/开关控件与 `PhoneUI_text_if_changed` 刷新纪律） |
 | WiFi 开关 | 不需要新硬件；ESP-IDF 支持运行时开关 |
-| 蓝牙开关 | **当前固件根本没编进 BT**，必须先使能 BT 组件才能开关 |
+| 蓝牙开关 | 需在 ESP32 侧使能 BT 组件才能开关 |
 
 ---
 
@@ -175,13 +175,13 @@ S2 瓦片跟随 $RD  WiFi 关/开像素差 3976、蓝牙 3935
 
 ---
 
-## 2. 关键技术依据（ESP-IDF v6.0.3 官方 API）
+## 2. 关键技术依据（ESP32 官方 API）
 
 ### 2.1 WiFi 无线电开关
 - 关：`esp_wifi_disconnect()` → `esp_wifi_stop()` → `esp_wifi_deinit()`
 - 开：`esp_wifi_init(WIFI_INIT_CONFIG_DEFAULT())` → `esp_wifi_set_mode(WIFI_MODE_STA)` →
   `esp_wifi_start()` → `esp_wifi_connect()`
-- 注意：WiFi 凭证存在 WiFi NVS，重连自动生效。`wifi_sta.c` 当前是一次性初始化，需重构为**可重入**的 `wifi_radio_off() / wifi_radio_on()`。
+- 注意：WiFi 凭证存在 WiFi NVS，重连自动生效。`wifi_sta.c` 需重构为**可重入**的 `wifi_radio_off() / wifi_radio_on()`。
 
 ### 2.2 蓝牙无线电开关（关键坑）
 官方**关闭顺序**（来自 `esp_bt.h` 文档示例）：
@@ -218,7 +218,7 @@ esp_bluedroid_init();  esp_bluedroid_enable();
 ### 3.2 蓝牙接收文件（SPP → SPI → TF）
 **建议目的地：STM32 TF 卡**（不是 ESP32 本地存）：
 - 流程：STM32 设置页「接收文件」→ `?RADIO BT ON` → `?FILE OPEN <name> <size>` → ESP32 进入「文件接收会话」，SPP 收字节 → 经 SPI 批量通道流式转发给 STM32 → STM32 写 TF 扇区（复用 `img_store`/FATFS 经验）→ CRC 校验 → 相册可见。
-- **SPI 吞吐瓶颈**：当前 `/64`=1.56 MHz、64B/事务、~5 ms 节拍，传文件偏慢。对策二选一或组合：
+- **SPI 吞吐瓶颈**：`/64`=1.56 MHz、64B/事务、~5 ms 节拍，传文件偏慢。对策二选一或组合：
   - 批量传输期把 SPI 提到 `/16`(12.5 MHz) 或 `/8`(25 MHz)（H7+ESP32 都能吃下），控制帧仍可用低速；
   - 协议层加「文件块」命令（分片 + 序号 + CRC），与现有 64B 事务兼容（多事务拼一个大块）。
 - ESP32 不落盘：字节到达即转发，峰值 RAM 仅环形缓冲几 KB。
@@ -229,7 +229,7 @@ esp_bluedroid_init();  esp_bluedroid_enable();
 
 | 风险 | 对策 |
 |---|---|
-| BT 栈 RAM/Flash 占用（ESP32 当前 app 44%，有余量） | P0 先开 BT 编一遍，确认 Flash/heap 预算 |
+| BT 栈 RAM/Flash 占用（ESP32 app 约 44%，有余量） | P0 先开 BT 编一遍，确认 Flash/heap 预算 |
 | 运行时反复开关 BT 误调 `mem_release` 致不可逆 | 铁律：只用 disable/deinit，禁止 mem_release；写进 `bt_radio.c` 头注释 |
 | `sdkconfig` 只改一处被覆盖（本项目历史坑） | **同时改 `sdkconfig` 与 `sdkconfig.defaults`** |
 | WiFi+BT 共存 RF 干扰/稳定性 | 实测联调，必要时 BT 仅文件传输时开、用完即关 |
