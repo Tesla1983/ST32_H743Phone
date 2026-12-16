@@ -1003,8 +1003,8 @@ static void pic_bar_set_from_pointer(int py, const GYrect* area)
  * 【为什么不能只靠 GY_EVENT_Pressing 的按下点做基准】
  *   旧实现：Pressed 记 press_y / press_scroll，Pressing 里 scroll = press_scroll - dy。
  *   这要求"按下 → 一连串 Pressing → 抬起"这条事件序列**一帧都不能断**。
- *   而本板触摸读是**位拍 I2C**（一次 GSTID+TP1 约 0.5 ms，且板上无外部上拉，
- *   自然丢读基线偏高）：只要中途有一帧读失败，touch_port 就会注入一次"抬起"；
+ *   而本板触摸读是**位拍 I2C**（一次 GSTID+TP1 约 0.5 ms，偶发读失败时
+ *   基线会偏高）：只要中途有一帧读失败，touch_port 就会注入一次"抬起"；
  *   下一帧读到触点又注入"按下" ⇒ 引擎侧 pressed_obj 被清掉又重建，
  *   我们这边 press_y 被重置到**手指当前所在位置** ⇒ dy 恒 ≈ 0 ⇒ 怎么拖都不动。
  *   同一次假抬起还会走 Released 分支：pic_drag_moved 也是 0 ⇒ 被当成"点了这张卡片"

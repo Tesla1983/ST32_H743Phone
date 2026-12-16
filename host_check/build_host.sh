@@ -2,8 +2,9 @@
 # ===========================================================================
 # 无头宿主构建：把 YMGUI + phone_shell 编成宿主可执行文件（不依赖 SDL2）
 #
-# 本机有 /c/mingw64 的 gcc（宿主编译器），但没有 SDL2 开发包；
-# SDL 依赖已被 host_lcd_stub.c 顶掉，所以能直接编。
+# 脚本按自身位置定位仓库根（仓库放在哪、在 Windows Git Bash 还是 Linux CI 下
+# 都能跑）；编译器默认取 /c/mingw64/bin/gcc（本机）或 PATH 里的 gcc（CI）。
+# 无 SDL2 开发包，SDL 依赖由 host_lcd_stub.c 顶掉。
 #
 # 与板级构建的差异（三处，都是为了在最小改动下跑起来）：
 #   1. 内存分配器用 YMGUI_Mem.c.vendor_orig（malloc 版）。
@@ -14,11 +15,15 @@
 # ===========================================================================
 set -e
 
-CC=${CC:-/c/mingw64/bin/gcc}
-R=/e/ymgui-h743/third_party/YMGUI
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CC=${CC:-}
+if [ -z "$CC" ]; then
+  if [ -x /c/mingw64/bin/gcc ]; then CC=/c/mingw64/bin/gcc; else CC=gcc; fi
+fi
+R="$ROOT/third_party/YMGUI"
 Y=$R/YMGUI
 P=$R/project_Demo/phone_shell
-H=/e/ymgui-h743/host_check
+H="$ROOT/host_check"
 B=$H/build
 mkdir -p "$B"
 

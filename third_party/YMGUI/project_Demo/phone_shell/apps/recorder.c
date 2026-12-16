@@ -289,8 +289,8 @@ static void record_toggle(GYOBJ obj)
 		else if (rc == -2)
 		{
 			/* ★ 补丁18c：ES8311 那一步失败 ⇒ **不当场判死**，交给 tick 隔拍重试。
-			 *   本板 I2C 首试 NACK ≈30% 且成簇（板上无外部上拉、仅 MCU 内部 ~40 kΩ），
-			 *   "点了没反应"比"多等两拍"差得多。 */
+			 *   I2C 首偶发 NACK 时，"点了没反应"比"多等两拍"差得多，
+			 *   因此失败后不当场判死，隔拍重试。 */
 			state.pending = 1;
 			state.active = 0;
 			state.adc_retry = REC_UI_RETRY;

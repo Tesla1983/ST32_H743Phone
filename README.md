@@ -4,7 +4,7 @@
 
 将国产 GUI 库 [YMGUI](https://github.com/Yao-Mi/YMGUI) 移植到一块 STM32H743VIT6 小系统板，运行其自带的中文手机 Shell（`project_Demo/phone_shell`）：320×480 并口屏 + 电容触摸 + 16 MB QSPI Flash + 外挂 **ES8311 音频编解码器** + 外挂 **ESP32 网络/蓝牙协处理器**，裸机（无 RTOS），CMake + GCC 构建，主体功能已上板实测。
 
-项目详情见 [`docs/`](docs/)（排针对照 `docs/HEADER_PINOUT.md`、硬件图 `docs/hw_ref/`）；开发过程叙事见 [`docs/DEVELOPMENT_LOG.md`](docs/DEVELOPMENT_LOG.md)。
+项目详情见 [`docs/`](docs/)（排针对照 `docs/HEADER_PINOUT.md`、硬件图 `docs/hw_ref/`、改进清单 `docs/IMPROVEMENT_BACKLOG.md`、ESP32 链路协议 `docs/ESP32_LINK_PROTOCOL.md`）；开发过程叙事见 [`docs/DEVELOPMENT_LOG.md`](docs/DEVELOPMENT_LOG.md)。
 
 ---
 
@@ -19,7 +19,7 @@
 | TF 卡槽 | Micro SD（无卡检测脚） | SDMMC1 4-bit：D0–D3 = PC8–PC11、CLK = PC12、CMD = PD2 |
 | VBAT | BAT54C 切换 VCC3.3 / VBAT_IN（无后备电池 ⇒ 断电 RTC 归零） | — |
 
-> 硬件权威为厂商资料包 `E:\BaiduNetdiskDownload\慧勤智远 STM32H743VIT6 V1.2小系统板\`（引脚/器件以 `2. 原理图\STM32H743VIT6 V1.2_SCH.pdf` 为准；该路径为本机资料位置）。
+> 硬件参考为厂商资料包「慧勤智远 STM32H743VIT6 V1.2 小系统板」（原理图 PDF 未随仓库分发；本仓库的接线结论以上方实测表与 [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md) 为准）。
 
 ---
 
@@ -75,7 +75,26 @@ probe-rs reset    $P                            # ⚠ download 后必须 reset�
 ## 固件能力
 
 - **桌面 Shell**：三页桌面（滑动切换的启动器）、最近任务、快捷下拉面板（控制中心）、状态栏、文件管理根页 3×2 文件夹网格、设置页（含滚动容器 + 滚动条，本工程新增）。
-- **16 个应用**：任务 · 音乐 · 相册 · 设置 · 时钟 · 天气 · 笔记 · 计算器 · 电话 · 短信 · 联系人 · 录音 · 文件 · 陀螺仪 · 相机 · 浏览器。
+- **16 个应用**：任务 · 音乐 · 相册 · 设置 · 时钟 · 天气 · 笔记 · 计算器 · 电话 · 短信 · 联系人 · 录音 · 文件 · 陀螺仪 · 相机 · 浏览器。各应用的真实硬件能力与界面演示区分见下表：
+
+| 应用 | 类型 | 数据与硬件 |
+|---|---|---|
+| 音乐 | 真实 | 读 TF 卡 `/YMGUI/MUSIC` 的 WAV，经 ES8311 / I2S2 播放（播放、暂停、进度、切歌） |
+| 录音 | 真实 | ES8311 采集 → 保存 WAV 到 TF 卡，可回放试听 |
+| 相册 | 真实 | TF 卡 BMP/JPEG/笔记图片导入 W25Q128，XIP 显示，双线性缩放 |
+| 文件 | 真实 | TF 卡目录浏览 / 选择 / 排序 / 删除；「蓝牙接收」会话依赖 ESP32 链路 |
+| 笔记 | 真实 | 正文保存 / 读取 TF 卡 `/YMGUI/NOTE/*.txt` |
+| 设置 | 真实 | 亮度 / 主题 / 半透明等配置持久化；WiFi、蓝牙开关经 ESP32 `$RD` 回流（依赖 ESP32 链路） |
+| 天气 | 真实（依赖 ESP32） | 多城市天气，经 UART4 来自 ESP32 |
+| 时钟 | 真实 | 秒表计时（系统 tick 驱动） |
+| 计算器 | 真实 | 本地四则运算 |
+| 任务 | 界面演示 | 5 条内置示例任务 + 本地勾选 / 添加（不持久化） |
+| 联系人 | 界面演示 | 4 条内置示例联系人 + 搜索过滤 |
+| 电话 | 界面演示 | 模拟拨号，不拨出电话（无蜂窝模块） |
+| 短信 | 界面演示 | 编辑与发送状态演示，不发送短信 |
+| 陀螺仪 | 界面演示 | 拖动模拟姿态，未接传感器 |
+| 相机 | 界面演示 | 模拟取景框，未调用摄像头 |
+| 浏览器 | 界面演示 | 演示页面，不加载网页 |
 - **中文输入法**：拼音 → 候选 → 上屏（单字 7291 + 词组 47280；词组词典常驻外部 Flash、零 RAM 索引，但**需先灌库**，否则退回单字）。
 - **时间 / 天气**：经 ESP32（UART4）取 NTP 时间 + 天气，状态栏与天气 App 显示。
 - **蓝牙收文件**：手机 SPP → ESP32 → SPI1 → 本板 TF 卡 → 图库（文件管理器「蓝牙接收」分类带进度条）。
@@ -90,8 +109,9 @@ probe-rs reset    $P                            # ⚠ download 后必须 reset�
 
 ```bash
 bash host_check/build_host.sh                  # 构建宿主程序
-host_check/build/phone_host.exe --selftest     # 203 条 UI 自检（当前 0 失败）
+host_check/build/phone_host.exe --selftest     # 全部界面自检断言（当前 0 失败）
 bash host_check/run_host_ui.sh                 # 跑 home/pages/interact 三套脚本，导出 13 张 320×480 raw565
+bash host_check/ci_check_host.sh               # CI 闸门：--selftest + 两遍 UI 输出逐字节确定性校验
 ```
 
 导出的 raw565 与板端整帧镜像格式一致，可与真机抓屏逐字节比对。详见 `docs/upstream/README.md` 第十节。

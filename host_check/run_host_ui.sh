@@ -17,12 +17,33 @@ OUT="${1:-$H/out/current}"
 
 bash "$H/build_host.sh" >/dev/null
 
+# 选一个真正能跑的 Python：Windows 上 PYTHON 环境变量 / `python3` 常指向失效的
+# 转发壳（如 C:\...\Python313-32\python.exe 不存在），所以每个候选都用
+# `-c "print(1)"` 验证通过才采用（CI 的 Ubuntu 用 python3）。
+PY=
+if [ -n "${PYTHON:-}" ] && "$PYTHON" -c "print(1)" >/dev/null 2>&1; then
+  PY=$PYTHON
+fi
+if [ -z "$PY" ]; then
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) _py_cands="python python3" ;;
+    *)                    _py_cands="python3 python" ;;
+  esac
+  for cand in $_py_cands; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "print(1)" >/dev/null 2>&1; then
+      PY=$cand
+      break
+    fi
+  done
+fi
+[ -n "$PY" ] || { echo "找不到可用的 Python（可设 PYTHON=...）"; exit 1; }
+
 for s in home pages interact; do
   mkdir -p "$OUT/$s"
   rm -f "$OUT/$s"/*.raw565 "$OUT/$s"/*.png
   HOST_SCRIPT="$H/ui_scripts/$s.scr" HOST_OUT="$OUT/$s" "$H/build/phone_host.exe" >/dev/null
   for f in "$OUT/$s"/*.raw565; do
-    python "$H/raw565_to_png.py" "$f" "${f%.raw565}.png" 320 480 >/dev/null
+    "$PY" "$H/raw565_to_png.py" "$f" "${f%.raw565}.png" 320 480 >/dev/null
   done
 done
 

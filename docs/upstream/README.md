@@ -269,3 +269,37 @@ if (!img->use_key) {
 - A2 复测 `g_ramp_mismatch=0` / `g_gram_mismatch=0`，`g_fault=0`、`g_shell_rc=0`；宿主 UI 13 张 raw565 哈希与本版前一致；
 - 参考哈希更新为 bin `be50b3d4…` / elf `fa664058…`，闸门 2/2 PASS。
 
+
+---
+
+## 十二、按外部评审落地改进清单（2026-12-16）
+
+新增 `docs/IMPROVEMENT_BACKLOG.md`：把 2026-12-16 外部评审中经核实值得做的项分成 P0（本轮实施）/ P1（分立立项）/ 不采纳。本轮改动：
+
+| 项 | 改动 | 备注 |
+|---|---|---|
+| **P0-1 宿主自检进 CI** | 新增 `host_check/ci_check_host.sh`（构建 → `--selftest` 全过 → 13 张 raw565 两遍逐字节一致）；`build_host.sh` / `run_host_ui.sh` 改为按脚本定位仓库、自动选可用 `gcc`/Python（Windows Git Bash 与 Linux 通用）；`.github/workflows/firmware-build.yml` 新增 `host-check` job | 不改固件源码 |
+| **P0-2 App 真实/演示矩阵** | 中英文 README 增加 16 应用矩阵（9 真实 / 7 界面演示：任务·联系人·电话·短信·陀螺仪·相机·浏览器）；删去 README 中厂商原理图的本机盘符路径 | 只改文档 |
+| **P0-3 LICENSE 拆分** | `LICENSE.md` 区分项目原创（CC-BY-SA-4.0）与第三方：YMGUI Apache-2.0、CMSIS Apache-2.0、STM32H7 HAL/LL（ST 许可）、FatFs（ChaN）、BSP/SYSTEM 厂商示例、DejaVu 字模 | 只改文档 |
+| **P0-4 源码旧板 I2C 注释清理** | `src/es8311.h` / `src/es8311.c` / `phone_shell/apps/files.c` / `recorder.c` 中“板上无外部上拉 / 内部 ~40 kΩ / 根治 4.7 kΩ”等旧板结论删除；严格同线数替换 | 固件重建哈希不变：bin `be50b3d4…` / elf `fa664058…`，闸门 2/2 PASS |
+| **P0-5 ESP32 协议参考** | 新增 `docs/ESP32_LINK_PROTOCOL.md`：SPI1 64B 事务、UART4 回退帧、`$DT/$WD/$WX/$WF/$RD/$BT/$!RS/$!BD`、`$?PING/WEA/RADIO/RD/WGET/BTF`、BT 文件 2 KB 块 + CRC16-CCITT-FALSE + 重传、超时参数与 v1 兼容规则 | 明确对端固件不在仓库、以文档做协议对齐 |
+| **P1-1 分片化设计** | 新增 `docs/IMG_IMPORT_TIME_SLICING_PLAN.md`：`img_store_poll` 阻塞点、XIP 不变式、策略 A（每切片恢复映射）与策略 B（UI 冻结但主循环返回）、状态机骨架、M0–M5 里程碑与回退开关 | 仅设计，实现待立项 + 上板验证 |
+
+验证：`bash host_check/ci_check_host.sh` rc=0（selftest OK、13/13 raw565 两遍一致）；板级重建 + 哈希闸门 2/2 PASS。
+
+---
+
+## 十二、按外部评审落地改进清单（2026-12-16）
+
+新增 `docs/IMPROVEMENT_BACKLOG.md`：把 2026-12-16 外部评审中经核实值得做的项分成 P0（本轮实施）/ P1（分立立项）/ 不采纳。本轮改动：
+
+| 项 | 改动 | 备注 |
+|---|---|---|
+| **P0-1 宿主自检进 CI** | 新增 `host_check/ci_check_host.sh`（构建 → `--selftest` 全过 → 13 张 raw565 两遍逐字节一致）；`build_host.sh` / `run_host_ui.sh` 改为按脚本定位仓库、自动选可用 `gcc`/Python（Windows Git Bash 与 Linux 通用）；`.github/workflows/firmware-build.yml` 新增 `host-check` job | 不改固件源码 |
+| **P0-2 App 真实/演示矩阵** | 中英文 README 增加 16 应用矩阵（9 真实 / 7 界面演示：任务·联系人·电话·短信·陀螺仪·相机·浏览器）；删去 README 中厂商原理图的本机盘符路径 | 只改文档 |
+| **P0-3 LICENSE 拆分** | `LICENSE.md` 区分项目原创（CC-BY-SA-4.0）与第三方：YMGUI Apache-2.0、CMSIS Apache-2.0、STM32H7 HAL/LL（ST 许可）、FatFs（ChaN）、BSP/SYSTEM 厂商示例、DejaVu 字模 | 只改文档 |
+| **P0-4 源码旧板 I2C 注释清理** | `src/es8311.h` / `src/es8311.c` / `phone_shell/apps/files.c` / `recorder.c` 中“板上无外部上拉 / 内部 ~40 kΩ / 根治 4.7 kΩ”等旧板结论删除；严格同线数替换 | 固件重建哈希不变：bin `be50b3d4…` / elf `fa664058…`，闸门 2/2 PASS |
+| **P0-5 ESP32 协议参考** | 新增 `docs/ESP32_LINK_PROTOCOL.md`：SPI1 64B 事务、UART4 回退帧、`$DT/$WD/$WX/$WF/$RD/$BT/$!RS/$!BD`、`$?PING/WEA/RADIO/RD/WGET/BTF`、BT 文件 2 KB 块 + CRC16-CCITT-FALSE + 重传、超时参数与 v1 兼容规则 | 明确对端固件不在仓库、以文档做协议对齐 |
+| **P1-1 分片化设计** | 新增 `docs/IMG_IMPORT_TIME_SLICING_PLAN.md`：`img_store_poll` 阻塞点、XIP 不变式、策略 A（每切片恢复映射）与策略 B（UI 冻结但主循环返回）、状态机骨架、M0–M5 里程碑与回退开关 | 仅设计，实现待立项 + 上板验证 |
+
+验证：`bash host_check/ci_check_host.sh` rc=0（selftest OK、13/13 raw565 两遍一致）；板级重建 + 哈希闸门 2/2 PASS。

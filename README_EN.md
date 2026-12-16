@@ -4,7 +4,7 @@
 
 Porting the domestic GUI library [YMGUI](https://github.com/Yao-Mi/YMGUI) to an STM32H743VIT6 system board, running its built-in Chinese phone Shell (`project_Demo/phone_shell`): a 320×480 parallel-interface display + capacitive touch + 16 MB QSPI Flash + an external **ES8311 audio codec** + an external **ESP32 network/Bluetooth coprocessor**, bare-metal (no RTOS), built with CMake + GCC. Main functions have been verified on real hardware.
 
-Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md), hardware drawings [`docs/hw_ref/`](docs/hw_ref/)); the development narrative is in [`docs/DEVELOPMENT_LOG.md`](docs/DEVELOPMENT_LOG.md).
+Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md), hardware drawings [`docs/hw_ref/`](docs/hw_ref/), improvement backlog [`docs/IMPROVEMENT_BACKLOG.md`](docs/IMPROVEMENT_BACKLOG.md), ESP32 link protocol [`docs/ESP32_LINK_PROTOCOL.md`](docs/ESP32_LINK_PROTOCOL.md)); the development narrative is in [`docs/DEVELOPMENT_LOG.md`](docs/DEVELOPMENT_LOG.md).
 
 ---
 
@@ -19,7 +19,7 @@ Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`
 | TF card slot | Micro SD (no card-detect pin) | SDMMC1 4-bit: D0–D3 = PC8–PC11, CLK = PC12, CMD = PD2 |
 | VBAT | BAT54C switches VCC3.3 / VBAT_IN (no backup battery ⇒ RTC resets on power loss) | — |
 
-> The authoritative hardware source is the local vendor package `E:\BaiduNetdiskDownload\慧勤智远 STM32H743VIT6 V1.2小系统板\` (pins/components are governed by `2. 原理图\STM32H743VIT6 V1.2_SCH.pdf`; that path is local to the author's machine).
+> The hardware reference is the vendor package "慧勤智远 STM32H743VIT6 V1.2 小系统板" (the schematic PDF is not redistributed with this repository; wiring conclusions in this repo follow the measured tables above and [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md)).
 
 ---
 
@@ -75,7 +75,26 @@ probe-rs reset    $P                            # ⚠ must reset after download,
 ## Firmware capabilities
 
 - **Desktop Shell**: three desktop pages (swipeable launcher), recent tasks, quick pull-down panel (control center), status bar, a 3×2 folder grid on the File Manager root page, settings page (with scrolling container + scrollbar, added in this project).
-- **16 apps**: Tasks · Music · Gallery · Settings · Clock · Weather · Notes · Calculator · Phone · SMS · Contacts · Recorder · Files · Gyroscope · Camera · Browser.
+- **16 apps**: Tasks · Music · Gallery · Settings · Clock · Weather · Notes · Calculator · Phone · SMS · Contacts · Recorder · Files · Gyroscope · Camera · Browser. Real hardware capability vs. UI demo is distinguished below:
+
+| App | Kind | Data & hardware |
+|---|---|---|
+| Music | Real | Reads WAV files in TF card `/YMGUI/MUSIC`, plays through ES8311 / I2S2 (play, pause, seek, next) |
+| Recorder | Real | Captures via ES8311 → saves WAV to the TF card; playback preview |
+| Gallery | Real | TF-card BMP/JPEG/note images imported to W25Q128, displayed via XIP, bilinear scaling |
+| Files | Real | TF-card directory browse / select / sort / delete; "Bluetooth receive" session relies on the ESP32 link |
+| Notes | Real | Saves / reads text in TF card `/YMGUI/NOTE/*.txt` |
+| Settings | Real | Brightness / theme / translucency persisted; WiFi & BT switches follow ESP32 `$RD` feedback (relies on ESP32 link) |
+| Weather | Real (needs ESP32) | Multi-city weather fetched via UART4 from the ESP32 |
+| Clock | Real | Stopwatch timing driven by the system tick |
+| Calculator | Real | Local four-function arithmetic |
+| Tasks | UI demo | 5 built-in sample tasks + local check/add (not persisted) |
+| Contacts | UI demo | 4 built-in sample contacts + search filter |
+| Phone | UI demo | Simulated dialing, no call is placed (no cellular module) |
+| SMS | UI demo | Edit and send-state demo, no message is sent |
+| Gyroscope | UI demo | Simulated attitude by dragging, no sensor attached |
+| Camera | UI demo | Mock viewfinder, camera not used |
+| Browser | UI demo | Demo page, web pages are not loaded |
 - **Chinese IME**: pinyin → candidates → commit (7291 single chars + 47280 phrases; the phrase dictionary resides in external Flash with a zero-RAM index, but **must be provisioned first**, otherwise it falls back to single-character candidates).
 - **Time / Weather**: fetched via ESP32 (UART4) as NTP time + weather, shown in the status bar and the Weather app.
 - **Bluetooth file receive**: phone SPP → ESP32 → SPI1 → board TF card → gallery (the File Manager "Bluetooth receive" category has a progress bar).
@@ -90,8 +109,9 @@ probe-rs reset    $P                            # ⚠ must reset after download,
 
 ```bash
 bash host_check/build_host.sh                  # build the host program
-host_check/build/phone_host.exe --selftest     # 203 UI assertions (currently 0 failures)
+host_check/build/phone_host.exe --selftest     # all UI self-test assertions (currently 0 failures)
 bash host_check/run_host_ui.sh                 # run home/pages/interact scripts, export 13 320×480 raw565 frames
+bash host_check/ci_check_host.sh               # CI gate: --selftest + byte-identical determinism over two UI runs
 ```
 
 The exported raw565 frames use the same format as the board's full-frame mirror, so they can be compared byte-for-byte with real-board captures. See section 10 of `docs/upstream/README.md`.

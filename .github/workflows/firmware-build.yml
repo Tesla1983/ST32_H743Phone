@@ -112,3 +112,35 @@ jobs:
             echo "- \`bin\` sha256：\`$(sha256sum build/ymgui-h743.bin | cut -c1-16)…\`"
             echo "- 可复现性：与 \`ci/firmware_reference.sha256\` 一致 ⇒ CI 产物 == 板上固件"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  host-check:
+    name: Host selftest & UI determinism
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装宿主构建依赖（gcc / python3）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc python3
+          gcc --version | head -1
+          python3 --version
+
+      # 与固件哈希闸门互补：同一份 phone_shell 源码在宿主桩下跑全部界面断言，
+      # 并导出三套 UI 脚本的 13 张 raw565、校验两次运行逐字节一致。
+      - name: 宿主自检（--selftest + 三套 UI 脚本确定性）
+        run: bash host_check/ci_check_host.sh
+
+      - name: 摘要
+        if: always()
+        run: |
+          {
+            echo "### 宿主自检与 UI 确定性"
+            echo ""
+            echo "- \`--selftest\`：phone_shell 界面断言全部通过（rc=0 且输出 OK）"
+            echo "- UI 脚本：home/pages/interact 三套共 13 张 320×480 raw565，两次运行逐字节一致"
+            echo "- 脚本：\`host_check/ci_check_host.sh\`（不依赖板子）"
+          } >> "$GITHUB_STEP_SUMMARY"
