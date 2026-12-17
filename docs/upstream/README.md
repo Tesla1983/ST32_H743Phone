@@ -412,3 +412,12 @@ if (!img->use_key) {
 - **踩坑**：`cond[12]` 装不下「等待天气」12 字节 UTF-8 + NUL（13 字节），被截断成 `?`；扩到 `cond[16]`。宿空空态截图 `等待天气` 完整。
 - **ESP32 固件入主仓库**：`firmware/esp32_uplink/`（源码子集，约 401 KB）：`main/`（17 文件：WiFi STA / BT SPP / NTP 天气 / 归属地选城 / 上行协议）、`tools/`、`docs/`、`CMakeLists.txt`、`partitions.csv`、`sdkconfig.defaults`（占位凭据）、`README.md`、`.gitignore`（排除 build / sdkconfig / logs）。副本文档里的旧板 COM/MAC/IDF 版本/本机路径已更新为新板口径（MAC `c0:49:ef:b4:3f:bc`、IDF v6.1）。
 - **验证**：宿主闸门 0 失败 + 13/13 两遍一致；上板 `g_net_high_x10=90/low=60/temp=50/code=3/bad_pkts=0`，`g_fault=0`、`g_shell_rc=0`；截图 `build/weather_card_v3.png`；固件哈希闸门 2/2 PASS（bin `456ff086…` / elf `64671997…`）。
+
+---
+
+## 十九、天气卡片 v4：温度放大居中（2026-12-17）
+
+- **布局**：卡片 276×104 不变。温度由 title 字模（墨迹 19px）换为 display 字模（墨迹 39px），用 `PhoneUI_label_ex(..., 1)` **水平居中**于卡片中心 x=138（不随位数偏移）；城市/更新时间仍在顶行左右，更新时间右移贴边（x=192）；状态与高低温合并为「小雨  高 9°  低 6°」用 `PhoneUI_label_ex(..., 2)` 居中于底行（y=80）；图标 52×52 保持右侧 (212,26)。
+- **合并串**：`home_weather_sync()` 内按 highlow 是否为空拼 `"%s  %s"`，只有状态时就是单串（空态「等待天气」）；`home_wx_cond`/`home_wx_highlow` 改名 `home_wx_sub`。
+- **踩坑**：`PhoneUI_label()` 没有字号参数（永远 regular）；居中且带字号要用 `PhoneUI_label_ex()`（默认 left=0）。
+- **验证**：宿主闸门 0 失败 + 13/13 两遍一致；上板 `g_net_high_x10=90/low=60/temp=50/code=3`、`g_net_bad_pkts=0`、`g_fault=0`、`g_shell_rc=0`；截图 `build/weather_card_v4.png`；哈希闸门 2/2 PASS（bin `f663743e…`/elf `96330122…`，text 1,693,612 B）。

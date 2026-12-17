@@ -61,7 +61,7 @@ static GYOBJ boot_logo, boot_bar, power_bar, power_title, restart_button;
 static GYOBJ recent_cards[APP_COUNT], home_buttons[APP_COUNT];
 static GYOBJ recent_empty, recent_count;
 static GYOBJ home_wx_city, home_wx_updated, home_wx_temp;
-static GYOBJ home_wx_cond, home_wx_highlow;
+static GYOBJ home_wx_sub;   /* 状态 + 高低温：底行居中的合并串 */
 static int scene = BOOT, current_app = -1, busy = 0, clearing = 0, splash_elapsed = 0;
 /* 出厂默认 50（用户 2026-10-04 决策：全亮刺眼）。
  * ⚠ 这个初值只在"没读到有效配置"时起作用；正常上电路径由 main.c 在
@@ -350,12 +350,18 @@ static const char* net_weather(void)
 static void home_weather_sync(void)
 {
     BoardNetHomeWeather hw;
+    char sub[64];
     BoardNet_HomeWeather(&hw);
+    /* 状态与高低温合并为一条底行居中串：有高低温时「小雨  高 9°  低 6°」，
+     * 没有高低温时只显示状态（空态「等待天气」）。 */
+    if (hw.highlow[0] != 0)
+        snprintf(sub, sizeof(sub), "%s  %s", hw.cond, hw.highlow);
+    else
+        snprintf(sub, sizeof(sub), "%s", hw.cond);
     PhoneUI_text_if_changed(home_wx_city,    hw.city);
     PhoneUI_text_if_changed(home_wx_updated, hw.updated);
     PhoneUI_text_if_changed(home_wx_temp,    hw.temp);
-    PhoneUI_text_if_changed(home_wx_cond,    hw.cond);
-    PhoneUI_text_if_changed(home_wx_highlow, hw.highlow);
+    PhoneUI_text_if_changed(home_wx_sub,     sub);
 }
 
 /* 每 250 ms 把上行链路的数据刷进界面。
@@ -1790,18 +1796,17 @@ static void build_home(void)
 	home_clock_c = PhoneUI_left_label(pages[0], 90, 9, 22, ":", WHITE, 1);
 	home_clock_m = PhoneUI_left_label(pages[0], 110, 9, 70, net_mm(), WHITE, 1);
 	home_date = PhoneUI_left_label(pages[0], 25, 75, 272, net_date(), RGB(232, 230, 243), 0);
-	/* 桌面天气卡片（2026-12-17 重排 v3）：276×104，删去湿度/PM2.5/AQI 辅助行，
-	 *   只保留 地点 / 当前温度 / 天气状态 / 高低温 / 更新时间 / 天气图标。
-	 *   层级：温度 36px（title）为视觉重点 → 地点、状态 24px（regular）→
-	 *   更新时间、高低温 18px（small）辅助；原顶部占位文案已移除、无替代句。
-	 *   底部 y=227，距第一页图标 y=238 仍有 11px，不遮挡桌面。 */
+	/* 桌面天气卡片（2026-12-17 重排 v4）：276×104 不变，删去湿度/PM2.5/AQI，
+	 *   信息层级 = 顶行 地点(左) + 更新时间(右) → 中部 温度（display 字模，墨迹
+	 *   39px，水平居中于卡片中心 x=138）→ 底行 状态 + 高低温合并居中 → 右侧图标。
+	 *   温度用 PhoneUI_label 居中绘制：轴心是 label 区域中心，不随位数移动。
+	 *   原顶部占位文案已移除、无替代句；底 y=227 距图标 y=238 留 11px。 */
 	GYOBJ widget = PhoneUI_panel(pages[0], 22, 123, 276, 104, RGB(68, 71, 110));
 	widget->draw_cb = PhoneUI_glass_draw;
-	home_wx_city    = PhoneUI_left_label(widget,  14,  6, 152, "", WHITE, 0);
-	home_wx_updated = PhoneUI_left_label(widget, 170, 10,  94, "", RGB(190, 192, 214), 2);
-	home_wx_temp    = PhoneUI_left_label(widget,  14, 33, 112, "--", WHITE, 3);
-	home_wx_cond    = PhoneUI_left_label(widget,  14, 72, 104, "", RGB(224, 224, 240), 0);
-	home_wx_highlow = PhoneUI_left_label(widget, 120, 75, 140, "", RGB(190, 192, 214), 2);
+	home_wx_city    = PhoneUI_left_label(widget,  14,  2, 152, "", WHITE, 0);
+	home_wx_updated = PhoneUI_left_label(widget, 192,  4,  72, "", RGB(190, 192, 214), 2);
+	home_wx_temp    = PhoneUI_label_ex(widget,     0, 16, 276, "--", WHITE, 1);
+	home_wx_sub     = PhoneUI_label_ex(widget,     0, 80, 276, "", RGB(224, 224, 240), 2);
 	GYOBJ weather = YMGUI_Creat_Obj_Creat(widget, 212, 26, 52, 52);
 	weather->draw_cb = PhoneUI_weather_draw;
 	home_weather_sync();
