@@ -144,3 +144,47 @@ jobs:
             echo "- UI 脚本：home/pages/interact 三套共 13 张 320×480 raw565，两次运行逐字节一致"
             echo "- 脚本：\`host_check/ci_check_host.sh\`（不依赖板子）"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  esp32-build:
+    name: ESP32 uplink firmware (ESP-IDF v6.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: espressif/idf:v6.1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 与固件哈希闸门互补：ESP32 协处理器源码也必须在干净环境可构建。
+      # sdkconfig.defaults 用占位 WiFi 凭据，不需要任何真实密钥。
+      - name: Build ESP32 uplink firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+          . "$IDF_PATH/export.sh"
+          cd firmware/esp32_uplink
+          idf.py -B build build
+          ls -l build/esp32_com8_wifi.bin build/esp32_com8_wifi.elf
+          sha256sum build/esp32_com8_wifi.bin
+
+      - name: Upload ESP32 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32-uplink-firmware-${{ github.sha }}
+          path: |
+            firmware/esp32_uplink/build/esp32_com8_wifi.bin
+            firmware/esp32_uplink/build/esp32_com8_wifi.elf
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 摘要
+        if: always()
+        run: |
+          {
+            echo "### ESP32 上行固件（ESP-IDF v6.1）"
+            echo ""
+            echo "- 目录：\`firmware/esp32_uplink/\`（\`sdkconfig.defaults\` 占位凭据，不依赖真实 WiFi 密码）"
+            echo "- 镜像：\`espressif/idf:v6.1\`；产物 \`esp32_com8_wifi.bin\` 由 upload-artifact 留存"
+          } >> "$GITHUB_STEP_SUMMARY"

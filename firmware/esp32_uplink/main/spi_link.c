@@ -5,7 +5,7 @@
  * 每个事务（主机轮询发起）：把出站队列前段装进 tx[3..] 回报 data_len，
  * 把主机 master TX 槽里的命令字节（$?... 片段）喂进 uplink_cmd_feed_bytes()。
  *
- * ⚠ 依据 ESP-IDF **v6.0.3** 官方头文件（不是网上老例程）：
+ * ⚠ 依据 ESP-IDF **v6.1** 官方头文件（不是网上老例程）：
  *   components/esp_driver_spi/include/driver/spi_slave.h
  *   spi_slave_initialize / spi_slave_queue_trans / spi_slave_get_trans_result
  * =========================================================================== */
@@ -23,8 +23,10 @@
 #include "driver/spi_slave.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "uplink_cmd.h"     /* uplink_cmd_feed_bytes() */
+#include "uplink_uart.h"    /* uplink_xport_set_spi()：主机静默时帧输出切回 UART0 */
 #include "bt_file.h"        /* bt_file_is_open()：文件会话期间把汇总日志打密一点 */
 
 static const char *TAG = "spi_link";
@@ -158,7 +160,8 @@ static esp_err_t slave_fill_queue(uint32_t k)
     for (uint32_t i = 3u + n; i < XFER_BYTES; i++) {
         tx[i] = 0xFFu;
     }
-    tx[0] = (n > 0u) ? 0x01u : 0x00u;
+    /* v1.3：status bit1 恒 1 = 从机固件在线（主机据此判链路存活；bit0 = 有数据） */
+    tx[0] = 0x02u | ((n > 0u) ? 0x01u : 0x00u);
     tx[1] = (uint8_t)(n & 0xFFu);
     tx[2] = (uint8_t)((n >> 8) & 0xFFu);
 
@@ -196,13 +199,29 @@ static void spi_slave_task(void *arg)
         }
     }
 
+    int64_t last_rx_us = esp_timer_get_time();
+
     while (1) {
         spi_slave_transaction_t *out = NULL;
-        /* 事务由主机发起（拉低 CS 出时钟），这里阻塞到最早那笔完成 */
-        esp_err_t r = spi_slave_get_trans_result(SLAVE_HOST, &out, portMAX_DELAY);
+        /* 事务由主机发起（拉低 CS 出时钟）。超时 100 ms 用于检测主机是否已切走：
+         * STM32 降级回 UART8 后不再发 SPI 事务 ⇒ 帧输出必须切回 UART0（GPIO1）回退口，
+         * 否则帧仍在 SPI 出站环里堆积、UART 回退收不到任何响应。 */
+        esp_err_t r = spi_slave_get_trans_result(SLAVE_HOST, &out, pdMS_TO_TICKS(100));
+        if (r == ESP_ERR_TIMEOUT) {
+            if (g_xport_spi && (esp_timer_get_time() - last_rx_us) > 1000000) {
+                uplink_xport_set_spi(0);
+                ESP_LOGI(TAG, "SPI 主机静默 >1s → 帧输出切回 UART0 回退");
+            }
+            continue;
+        }
         if (r != ESP_OK) {
             ESP_LOGE(TAG, "get_trans_result failed: %s", esp_err_to_name(r));
             continue;
+        }
+        last_rx_us = esp_timer_get_time();
+        if (!g_xport_spi) {
+            uplink_xport_set_spi(1);
+            ESP_LOGI(TAG, "SPI 主机恢复活动 → 帧输出切回 SPI");
         }
 
         /* 指回我们自己的槽位（IDF 原样返回放入的指针）。

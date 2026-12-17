@@ -114,7 +114,7 @@ CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
 # ---------------------------- 蓝牙（双模 + 经典 SPP，2026-10-10 P0） ----------------------
 # 仅使能组件；运行时无线电默认仍 OFF（由 STM32 经 SPI 命令 ?RADIO BT ON 才开启）。
-# 符号名以 ESP-IDF v6.0.3 Kconfig 为准（部分老名已 rename，写错会静默失效）：
+# 符号名以 ESP-IDF v6.1 Kconfig 为准（部分老名已 rename，写错会静默失效）：
 #   CONFIG_LUEDROID_ENABLED  -> CONFIG_BT_BLUEDROID_ENABLED
 #   CONFIG_CLASSIC_BT_ENABLED -> CONFIG_BT_CLASSIC_ENABLED
 # SPP 依赖 BT_CLASSIC_ENABLED（Kconfig：depends on BT_CLASSIC_ENABLED）。
@@ -135,7 +135,7 @@ CONFIG_BT_SPP_ENABLED=y
 #   BOD 阈值已是最低档（CONFIG_ESP_BROWNOUT_DET_LVL=0 ≈ 2.43 V）⇒ **3.3 V 真的塌了**，
 #   不可能是"阈值太敏感"，也不能靠继续降低阈值绕过（那等于让芯片在欠压下属运行，禁止）。
 #
-# 下面两项都来自 ESP-IDF v6.0.3 官方 Kconfig（components/esp_phy/Kconfig），
+# 下面两项都来自 ESP-IDF v6.1 官方 Kconfig（components/esp_phy/Kconfig），
 # 是给"供电撑不住射频峰值电流"的场景准备的正规开关，不是自造手段。
 
 # ① 编译期就把 PHY init data 里的最大发射功率压到 10 dBm。

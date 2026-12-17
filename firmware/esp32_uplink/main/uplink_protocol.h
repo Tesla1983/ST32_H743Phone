@@ -93,6 +93,14 @@
 #define FRM_RADIO   "RD"
 #define FRM_LOOP    "LB"
 
+/* ---- 协议版本 / 能力位（v1.3，2026-12-18）----
+ * $?PING 响应的附加字段：$!RS,PING,1,<uptime_ms>,<proto>,<caps>
+ *   proto = "1.3"（主.次）；caps 为十进制位图：
+ *     bit0 = SPI 从机 status bit1 存活位 + 主机静默 1 s 自动把帧输出切回 UART0
+ *     bit1 = 支持 #<seq> 命令序号前缀去重（重复 seq 只重放缓存的 $!RS，不重复执行） */
+#define UPLINK_PROTO_VER  "1.3"
+#define UPLINK_CAPS       3u
+
 /* 单帧最大长度（含 $ * HEX \r\n 与结尾 NUL）。
    天气帧含 UTF-8 中文文本，是最长的一种。
    ⚠ WX 比 WD 多一个 9 位城市码 + 1 个逗号 = 10 字节，192 仍然够，不用改。 */

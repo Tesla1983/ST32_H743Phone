@@ -9,7 +9,7 @@
  *  数据来源（都是实测过的，不是照文档猜的）
  *  ---------------------------------------------------------------------------
  *  时间 : SNTP，默认服务器 ntp.aliyun.com（用户指定），备 time.pool.aliyun.com
- *         ESP-IDF v6.0.3 的 esp_netif_sntp_* 系列 API。
+ *         ESP-IDF v6.1 的 esp_netif_sntp_* 系列 API。
  *
  *  天气 : http://t.weather.sojson.com/api/weather/city/<城市码>
  *         城市码默认来自 Kconfig；2026-12-17 起可先按**公网 IP 归属地**
@@ -277,7 +277,7 @@ static void geoip_resolve_once(void)
 
 /* ========================== JSON 极简字段提取 ============================ */
 /*
- * 为什么不用 cJSON：ESP-IDF v6.0.3 **不再自带 json 组件**
+ * 为什么不用 cJSON：ESP-IDF v6.1 **不再自带 json 组件**
  * （components/json 已移除，需走组件管理器联网拉取）。
  * 而这里只需要从一个结构固定的 3.5 KB 响应里取 7 个字段，
  * 为它引入一个带 malloc 的解析库既不划算，也违反本任务的内存纪律。

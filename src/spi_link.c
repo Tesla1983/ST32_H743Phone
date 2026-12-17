@@ -55,6 +55,26 @@ volatile int      g_spi_err_code = 0;
  * 做成运行期可写是为了能**不改固件**地把它调小回退（SWD 写一下即可）。 */
 volatile uint32_t g_spi_burst    = 8;
 
+/* ---- 链路健康（v1.3）：从机存活位 + 超时降级 / 探测恢复 ---- */
+#define SPI_LINK_TIMEOUT_MS   1200u   /* 这么久没见到存活位 → 降级 */
+#define SPI_LINK_PROBE_MS      100u   /* 降级期间探测间隔 */
+#define SPI_LINK_RECOVER_N      3u    /* 连续见到存活位几笔 → 恢复 */
+
+volatile int      g_spi_healthy       = 1;
+volatile uint32_t g_spi_miss_n        = 0;
+volatile uint32_t g_spi_alive_tx_n    = 0;
+volatile uint32_t g_spi_degrade_n     = 0;
+volatile uint32_t g_spi_recover_n     = 0;
+volatile uint32_t g_spi_degrade_ms    = 0;
+volatile uint32_t g_spi_last_alive_ms = 0;
+volatile uint32_t g_spi_cmd_drop      = 0;
+volatile uint32_t g_spi_sim_dead      = 0;
+
+static uint32_t s_last_alive_ms;
+static uint32_t s_last_probe_ms;
+static uint32_t s_alive_streak;
+static int      s_link_armed;
+
 static uint32_t presc_to_hal(int p)
 {
     switch (p)
@@ -203,9 +223,33 @@ int spi_link_init(uint32_t baud_presc)
     return 0;
 }
 
+static void spi_link_mark_dead(uint32_t now_ms)
+{
+    if (g_spi_healthy != 0)
+    {
+        uint32_t pend = (s_cmd_head - s_cmd_tail) & CMD_RING_MASK;
+
+        g_spi_healthy    = 0;
+        g_spi_degrade_n++;
+        g_spi_degrade_ms = now_ms;
+        /* 环里未发出的字节没上过线：降级时清掉，防恢复后补发陈旧命令 */
+        g_spi_cmd_drop += pend;
+        s_cmd_tail = s_cmd_head;
+    }
+    s_last_probe_ms = now_ms;
+}
+
+static void spi_link_note_miss(uint32_t now_ms)
+{
+    s_alive_streak = 0u;
+    g_spi_miss_n++;
+    if (g_spi_healthy != 0 && (now_ms - s_last_alive_ms) >= SPI_LINK_TIMEOUT_MS)
+        spi_link_mark_dead(now_ms);
+}
+
 int spi_link_active(void)
 {
-    return (g_spi_init_rc == 0) ? 1 : 0;
+    return (g_spi_init_rc == 0 && g_spi_healthy != 0) ? 1 : 0;
 }
 
 int spi_link_cmd_enqueue(const char* text)
@@ -238,13 +282,40 @@ void spi_link_poll(uint32_t now_ms)
     if (g_spi_init_rc != 0)
         return;
 
+    if (s_link_armed == 0)
+    {
+        s_link_armed    = 1;
+        s_last_alive_ms = now_ms;      /* 开机宽限：给从机启动留时间 */
+        s_last_probe_ms = now_ms;
+    }
+
+    /* 测试钩子：模拟对端失联（不跑事务、立即降级）；写 0 后靠探测恢复 */
+    if (g_spi_sim_dead != 0u)
+    {
+        if (g_spi_healthy != 0) { spi_link_mark_dead(now_ms); }
+        return;
+    }
+
+    /* 降级期间只按 SPI_LINK_PROBE_MS 低频探测（空事务也带存活位） */
+    if (g_spi_healthy == 0)
+    {
+        if ((now_ms - s_last_probe_ms) < SPI_LINK_PROBE_MS)
+            return;
+        s_last_probe_ms = now_ms;
+    }
+
     /* ---- 本拍要不要干活？两种情形 ----
      *   ① 从机说"有数据"（ready 高），或命令环里还有东西要发 ⇒ 有事，走 burst；
      *   ② 都没有 ⇒ 只是空闲心跳，维持 ~5 ms 一拍（用于把 $?RD 这类命令发出去、
      *      以及从机 ready 还没拉起来时也能把状态帧取回来）。
      * ⚠ 空闲心跳不能删：ready 是"从机出站队列非空"，而队列里刚被取空的那一刻
      *   到下一次 ready 拉高之间没有信号，全靠主机周期轮询兜住。 */
-    if ((g_spi_burst == 0u) || (g_spi_burst == 1u))
+    if (g_spi_healthy == 0)
+    {
+        s_last = now_ms;
+        budget = 1u;                   /* 降级探测：一笔足够，别空转 */
+    }
+    else if ((g_spi_burst == 0u) || (g_spi_burst == 1u))
     {
         /* burst 被关掉（g_spi_burst=0）或 =1 ⇒ 退回"每 5 ms 一笔"的老节奏 */
         if ((now_ms - s_last) < 5u)
@@ -315,7 +386,28 @@ void spi_link_poll(uint32_t now_ms)
             if (g_spi_err == 0u)
                 g_spi_err_code = (int)s_hspi.ErrorCode;
             g_spi_err++;
+            spi_link_note_miss(now_ms);
             return;                 /* ⚠ 出错立刻收手：连跑会把一个超时放大成 N 个 */
+        }
+
+        /* 从机存活位：status bit1（v1.3 起从机每次事务恒置 1；浮动/旧固件为 0） */
+        if ((rx[0] & 0x02u) != 0u)
+        {
+            g_spi_alive_tx_n++;
+            g_spi_miss_n    = 0u;
+            s_last_alive_ms = now_ms;
+            g_spi_last_alive_ms = now_ms;
+            if (s_alive_streak < SPI_LINK_RECOVER_N)
+                s_alive_streak++;
+            if (g_spi_healthy == 0 && s_alive_streak >= SPI_LINK_RECOVER_N)
+            {
+                g_spi_healthy = 1;
+                g_spi_recover_n++;
+            }
+        }
+        else
+        {
+            spi_link_note_miss(now_ms);
         }
 
         g_spi_irq_level = (HAL_GPIO_ReadPin(SPI_RDY_PORT, SPI_RDY_PIN) == GPIO_PIN_SET) ? 1u : 0u;

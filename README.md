@@ -119,6 +119,8 @@ bash host_check/ci_check_host.sh               # CI 闸门：--selftest + 两遍
 
 导出的 raw565 与板端整帧镜像格式一致，可与真机抓屏逐字节比对。详见 `docs/upstream/README.md` 第十节。
 
+CI（GitHub Actions）共 3 个 job：**STM32 构建 + 固件哈希闸门**、**宿主自检与 UI 确定性**、**ESP32 上行固件构建**（`firmware/esp32_uplink/`，`espressif/idf:v6.1` 容器，占位 WiFi 凭据即可编）。
+
 ---
 
 ## 目录结构

@@ -328,6 +328,24 @@ extern volatile uint32_t g_net_rx_bytes;
  *   但别在渲染路径里高频调用。 */
 int  uart_link_cmd(const char* type, const char* body);
 
+/* v1.3：带命令序号（`#<seq>$?...` 前缀）的命令发送。
+ * seq_slot == NULL：每次分配新序号（链路不支持时自动退回旧格式，无前缀）。
+ * seq_slot != NULL：*seq_slot == 0 → 分配新序号并写回；!= 0 → **复用**该序号
+ *   （超时重试 / 切换回退时同一条逻辑命令用同一序号，对端据此去重并重放响应）。
+ * 协议未协商到 1.3 前不发前缀（兼容旧 ESP32 固件）。 */
+int  uart_link_cmd_ex(const char* type, const char* body, uint32_t* seq_slot);
+
+/* ---- 协议版本 / 链路健康诊断（v1.3，2026-12-18）---- */
+extern volatile uint32_t g_cmd_seq;          /* 最近一次分配的命令序号 */
+extern volatile uint32_t g_cmd_seq_en;       /* 1=对端 PING 已报 1.3+，命令带 #seq 前缀 */
+extern volatile uint32_t g_net_proto_major;  /* 对端回报的协议主版本（0=未报） */
+extern volatile uint32_t g_net_proto_minor;
+extern volatile uint32_t g_net_proto_caps;   /* 对端能力位（十进制）：bit0 存活位, bit1 命令去重 */
+extern volatile uint32_t g_net_proto_bad;    /* 1=主版本不匹配（本端预期 1） */
+extern volatile uint32_t g_net_proto_seen;   /* 收到带版本的 $!RS,PING 次数 */
+extern volatile uint32_t g_net_esp_uptime_ms;/* 最近 $!RS,PING 回报的对端运行毫秒（判重放） */
+extern volatile uint32_t g_cmd_dup_req;      /* SWD 测试钩子：写 1 → 用上一序号重发 $?PING */
+
 /* ---- 给 UI 的换算结果 ----
  * 为什么要这几个：phone_shell 不认识 g_net_* 这些变量，也不该认识（与
  * BoardGallery_* 同一套分层）。这里只给"界面能直接画的字符串"，

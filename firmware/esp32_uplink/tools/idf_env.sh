@@ -1,4 +1,4 @@
-# ESP-IDF v6.0.3 环境变量 —— 供 source 使用
+# ESP-IDF v6.1 环境变量 —— 供 source 使用
 #
 # 为什么不用官方 export.sh / export.ps1？
 # ----------------------------------------------------------------------------
@@ -15,13 +15,13 @@ export IDF_TOOLS_PATH='C:\Espressif\tools'
 export ESP_ROM_ELF_DIR='C:\Espressif\tools\esp-rom-elfs\20241011'
 export IDF_PYTHON_ENV_PATH='C:\Espressif\tools\python\v6.1\venv'
 
-# 官方格式是「主.次」（v6.0.3 → "6.0"），见 tools/idf_tools.py 的 get_idf_version()
+# 官方格式是「主.次」（v6.1 → "6.1"），见 tools/idf_tools.py 的 get_idf_version()
 # 与 tools/activate.py。"6.0" 与 EIM 生成的激活脚本取值一致。
 # 缺了它，组件管理器会在 Version.coerce(None) 上抛 TypeError。
 export ESP_IDF_VERSION='6.1'
 
 # ⚠️⚠️ 必须让 MSYSTEM 不在子进程环境里，否则 idf.py 会「静默空转」 ⚠️⚠️
-# ESP-IDF v6.0.3 的 tools/idf.py 结尾：
+# ESP-IDF v6.1 的 tools/idf.py 结尾：
 #
 #     if __name__ == '__main__':
 #         try:

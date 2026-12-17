@@ -84,6 +84,17 @@ static size_t   s_line_n;
 /* 观察窗口起点：心跳里用它算"这一轮新增了多少字节"。 */
 static uint32_t s_mark_bytes;
 
+/* ---- v1.3 命令序号去重（#<seq>$?...）----
+ * 同一 seq 重发（超时重试 / SPI→UART 回退重试）只重放上一条缓存的 $!RS，
+ * 不重复执行命令；没有 RS 缓存的重复（如 ?RD 只有 $RD 广播）放行重执行（幂等）。 */
+static uint32_t s_last_seq;
+static int      s_last_seq_valid;
+static int      s_cur_seq_valid;
+static uint32_t s_cur_seq;
+static int      s_last_rs_valid;
+static char     s_last_rs[FRAME_MAX_LEN];
+static uint32_t s_dup_n;
+
 /* ====================== CRC-16/CCITT-FALSE ====================== */
 /*
  * 为什么不用 XOR8：XOR 对「字节顺序换了」「整段偏移」这类错误完全无感，
@@ -120,6 +131,14 @@ static void send_rs(const char *cmd, int rc, const char *extra)
     if (frame_build(frame, sizeof(frame), "!RS", body) < 0) {
         ESP_LOGW(TAG, "响应组帧失败（缓冲不足）");
         return;
+    }
+    /* 带序号的命令：缓存这条 $!RS，供同 seq 重发时原样重放（不重复执行） */
+    if (s_cur_seq_valid && s_last_seq_valid && s_cur_seq == s_last_seq) {
+        size_t fl = strlen(frame);
+        if (fl < sizeof(s_last_rs)) {
+            memcpy(s_last_rs, frame, fl + 1u);
+            s_last_rs_valid = 1;
+        }
     }
     uplink_uart_send(frame);
 }
@@ -235,9 +254,11 @@ static esp_err_t http_get(const char *url, uint8_t *buf, size_t cap, size_t *out
 
 static void cmd_ping(void)
 {
-    char extra[24];
-    snprintf(extra, sizeof(extra), "%llu",
-             (unsigned long long)(esp_timer_get_time() / 1000));   /* uptime ms */
+    /* v1.3：uptime_ms,proto,caps（旧 STM32 只取前 3 个字段，多出的忽略） */
+    char extra[48];
+    snprintf(extra, sizeof(extra), "%llu," UPLINK_PROTO_VER ",%u",
+             (unsigned long long)(esp_timer_get_time() / 1000),   /* uptime ms */
+             (unsigned)UPLINK_CAPS);
     send_rs("PING", 1, extra);
     s_ping_n++;
 }
@@ -646,6 +667,32 @@ static void handle_line(char *s)
     if (d == NULL) {
         return;
     }
+
+    /* v1.3：#<seq> 前缀（位于最后一个 '$' 之前；旧格式行没有前缀）*/
+    uint32_t seq = 0u;
+    int      has_seq = 0;
+    {
+        char *p = d;
+        while (p > s && p[-1] != '\n' && p[-1] != '\r') {
+            --p;
+            if (*p == '#') {
+                char *q = p + 1;
+                uint32_t v = 0u;
+                int digits = 0;
+                while (q < d && *q >= '0' && *q <= '9') {
+                    v = v * 10u + (uint32_t)(*q - '0');
+                    q++;
+                    digits++;
+                }
+                if (digits > 0 && q == d) {
+                    seq = v;
+                    has_seq = 1;
+                }
+                break;
+            }
+        }
+    }
+
     char *st = strchr(d, '*');
     if (st == NULL || st < d + 2) {
         return;
@@ -661,6 +708,28 @@ static void handle_line(char *s)
         s_xor_fail++;
         ESP_LOGW(TAG, "命令校验失败: 收到 %02X 期望 %02X", claimed, (unsigned)x);
         return;
+    }
+
+    /* 同一序号的重发：只重放缓存的 $!RS（不重复执行）；无 RS 缓存则放行（幂等查询） */
+    if (has_seq) {
+        s_cur_seq = seq;
+        s_cur_seq_valid = 1;
+        if (s_last_seq_valid && seq == s_last_seq) {
+            if (s_last_rs_valid) {
+                s_dup_n++;
+                ESP_LOGI(TAG, "重复命令 seq=%lu → 重放上一条响应（不重复执行）",
+                         (unsigned long)seq);
+                uplink_uart_send(s_last_rs);
+                s_cur_seq_valid = 0;
+                return;
+            }
+        } else {
+            s_last_seq = seq;
+            s_last_seq_valid = 1;
+            s_last_rs_valid = 0;
+        }
+    } else {
+        s_cur_seq_valid = 0;
     }
 
     *st = '\0';                       /* 现在 d+1 起 = "?<CMD>[,<args>]" */
@@ -696,6 +765,7 @@ static void handle_line(char *s)
         s_unknown++;
         ESP_LOGW(TAG, "不认识的命令类型: %s", type);
     }
+    s_cur_seq_valid = 0;
 }
 
 /* ====================== 接收任务 ====================== */

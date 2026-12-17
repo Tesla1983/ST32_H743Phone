@@ -119,6 +119,8 @@ bash host_check/ci_check_host.sh               # CI gate: --selftest + byte-iden
 
 The exported raw565 frames use the same format as the board's full-frame mirror, so they can be compared byte-for-byte with real-board captures. See section 10 of `docs/upstream/README.md`.
 
+CI (GitHub Actions) has 3 jobs: **STM32 build + firmware hash gate**, **host selftest & UI determinism**, and **ESP32 uplink firmware build** (`firmware/esp32_uplink/`, `espressif/idf:v6.1` container; placeholder WiFi credentials suffice).
+
 ---
 
 ## Directory structure

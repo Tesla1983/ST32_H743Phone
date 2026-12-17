@@ -18,7 +18,7 @@
 | # | 项 | 范围与验收 | 状态 |
 |---|---|---|---|
 | P1-1 | **`img_store_poll` / QSPI 擦写分片化** | 把 BMP/JPEG 导入、删除的阻塞流程改为可恢复状态机，每拍只做有限工作；保留 XIP 映射不变式；验收含导入耗时上限、动画/触摸/音频/网络并发不卡死、既有图片验收脚本回归。设计与里程碑见 `docs/IMG_IMPORT_TIME_SLICING_PLAN.md` | ✅ 已实施（2026-12-16，见下） |
-| P1-2 | **ESP32 固件独立仓库 + 协议版本号** | 新板 ESP32 接上后：对端固件公开为独立仓库；`$?PING` 响应带回协议版本；两侧按 `docs/ESP32_LINK_PROTOCOL.md` 的兼容规则维护 | ⏸ 等新板 ESP32 接上 |
+| P1-2 | **ESP32 固件入库 + 协议版本号** | ESP32 源码已入主仓库 `firmware/esp32_uplink/`；CI 新增 `esp32-build`（ESP-IDF v6.1）；`$?PING` 回应答 `<proto>,<caps>`（v1.3）；两侧按 `docs/ESP32_LINK_PROTOCOL.md` 兼容规则维护 | ✅ 已实施（2026-12-18） |
 | P1-3 | **硬件资料归档** | 原理图/模块接线图的允许公开版本 + 硬件版本说明放入 `docs/hw_ref/`；README 引用改为仓库内文档（本机盘符路径已去） | ⏸ 待提供可分发资料 |
 
 ### P1-1 实施结果（2026-12-16）
@@ -53,3 +53,12 @@
 ### 补充（2026-12-17）：PB9 复用根治
 
 原评审第 4 条「硬件复用关系」落地：ESP32 串口由 UART4(PB9/PB8) 迁到 **UART8(PE1/PE0)**，PB9 专归 ES8311 I2S2_WS(LRCK)，不再放音借脚/停声还脚。新板接线按 README 表改 PE1/PE0；验证见 `docs/upstream/README.md` §十五。
+
+## 第二轮评审 P0（稳定性里程碑首批，2026-12-17 ~ 18）
+
+| # | 项 | 动作 | 状态 |
+|---|---|---|---|
+| R2-P0-1 | **主循环长耗时治理：逐服务打点 + 基线** | `src/main.c` 增 `g_perf_svc_*[12]` / `g_perf_loop_*` 打点（S1）；S2 开销噪声内；S3 `--no-bt` 基线：热路径 6 槽 <1 ms，IMG 48~57 ms 擦写切片；归因证明首报 26 次欠载是脚本 `stop_music()` 后读数误报，修正取样后窗口内**欠载 0**，48~57 ms 切片在音频环余量（≈84 ms）内 ⇒ **不做延后擦写**（详见 `docs/MAIN_LOOP_LATENCY_PLAN.md` §8） | ✅ 已实施（268599e / 783497d） |
+| R2-P0-2 | **ESP32 固件进入 CI** | `.github/workflows/firmware-build.yml` 新增 `esp32-build` job（`espressif/idf:v6.1` 容器，构建 `firmware/esp32_uplink/`，上传 bin/elf）；本地干净目录同配置构建通过（bin 1,324,336 B） | ✅ 已实施（2026-12-18） |
+| R2-P0-3 | **SPI 心跳 / 失联降级 UART8 / 协议版本与序号去重** | SPI status `bit1`=从机存活；1200 ms 无存活→降级（命令走 UART8，清未发命令环）；降级每 100 ms 探测、连续 3 次存活恢复；ESP32 SPI 静默 >1 s 自动把帧输出切回 UART0；`$?PING` 回 `<proto=1.3>,<caps=3>`；命令 `#<seq>$?...` 重试复用序号、对端重复 seq 只重放缓存 `$!RS` 不重执行；新增 `tools/link_health_check.py` | ✅ 已实施并上板验证（2026-12-18） |
+| R2-P0-4 | **文档一致性** | `LICENSE.md`（ESP32 源码位置）、ESP32 CMake/源码注释 v6.0.3→v6.1、README 命令口 GPIO16→GPIO22/现行口表、HARDWARE 旧设计加历史抬头、`docs/ESP32_LINK_PROTOCOL.md` 升 v1.3、本清单 P1-2 更新 | ✅ 已实施（2026-12-18） |

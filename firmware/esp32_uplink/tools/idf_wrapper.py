@@ -9,7 +9,7 @@ r"""
   - `env -u MSYSTEM`       → 子进程里它又回来了
   - `export MSYSTEM=`      → 子进程里是 ''，但 `'MSYSTEM' in os.environ` 依然为 True
 
-而 ESP-IDF v6.0.3 的 tools/idf.py 结尾是这样写的：
+而 ESP-IDF v6.1 的 tools/idf.py 结尾是这样写的：
 
     if __name__ == '__main__':
         try:

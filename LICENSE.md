@@ -20,7 +20,7 @@ Attribution-ShareAlike 4.0 International）许可：允许复制、修改、再�
 
 ## 未包含在仓库中的配套件
 
-- **ESP32 网络/蓝牙协处理器固件**：不在本仓库内（协议参考见 `docs/ESP32_LINK_PROTOCOL.md`）。
+- **ESP32 网络/蓝牙协处理器固件**：源码在本仓库 `firmware/esp32_uplink/`（ESP-IDF v6.1，构建说明见该目录 README；协议见 `docs/ESP32_LINK_PROTOCOL.md`）；预编译镜像与真实 WiFi 凭据不入库。
 - **厂商原理图 PDF**：不在本仓库内（接线结论以 `docs/HEADER_PINOUT.md` 与 README 实测表为准）。
 
 > 再分发本仓库时，请同时保留 `third_party/YMGUI/LICENSE`、`assets/FONT_LICENSE.txt`

@@ -446,3 +446,20 @@ if (!img->use_key) {
 - **`--no-bt` 基线（S3，192×128 BMP + 音乐 + 触摸）**：热路径 6 槽 `max_ms=0`；**IMG max 57 ms（>2ms 13 次）、WAV 19 ms（9 次）、RENDER 9 ms（6 次）**；`loop busy max 68 ms`、`over16=14`；`g_tick_ms_max=69`；导入/触摸/健康全部 PASS；首版脚本报的 `g_ao_under_dma` 增量 26 **经归因实验证实是取样时机误报**（见下）。
 - **S5 归因与复测（2026-12-17）**：脚本原先在 `stop_music()` 之后才读欠载计数；`wav_play_stop()` 淡出期清 feeder、环被抽干，停播本身会让 `g_ao_under_dma` 每次 +10~13（纯播放无导入亦如此，H 实验）。零轮询实验 B（音乐+BMP 14 片/54 ms）与盲窗口 G 的窗口内 `under_dma=0`、环最低 6144/4096 半字（63/42 ms）⇒ **单次 48~57 ms 擦写切片在音频环余量（≈84 ms）内，不需要做延后擦写**（延后会让导入卡到整首 77 s 曲目结束）；残余观察项为 JPEG 长切片（历史最坏 ~98 ms）。
 - **脚本修正**：`tools/loop_concurrency_check.py` 把音频欠载锁存移到 `stop_music()` 之前；修正后 `--no-bt` **PASS（0 失败）**：`under_dma/underrun/wav_underrun` 均 0，IMG 55 ms / loop busy 66 ms / over20=2，导入 14 片+触摸翻页正常，`g_fault=0`。固件未改（哈希同 268599e：`07a3d8bb…`/`b2200b43…`）。
+
+---
+
+## 二十二、P0 收尾：ESP32 进 CI + SPI/UART 心跳降级与协议 v1.3（2026-12-18）
+
+- **CI**：`.github/workflows/firmware-build.yml` 新增 `esp32-build` job（`espressif/idf:v6.1` 容器构建 `firmware/esp32_uplink/`，上传 bin/elf）；现为 3 个 job（STM32 构建+哈希闸门 / 宿主自检+UI 确定性 / ESP32 构建）。本机干净目录同配置构建通过（bin 1,324,336 B，2m38s）。
+- **链路健康（v1.3）**：
+  - ESP32 SPI 从机 `status bit1` 恒 1（存活位）；STM32 每笔事务判存活：**1200 ms** 无存活 → 降级（`spi_link_active()=0`，命令改走 UART8，SPI 命令环未发字节丢弃 `g_spi_cmd_drop`）；降级每 **100 ms** 探测，连续 **3** 笔存活 → 恢复。
+  - ESP32 SPI 静默 **>1 s** 自动把帧输出切回 UART0（GPIO1→STM32 PE0）；再次收到 SPI 事务即切回 SPI 出站环。
+  - `$?PING` 响应追加协议/能力：`$!RS,PING,1,<uptime_ms>,1.3,3`（`caps` bit0=存活位+自动回退，bit1=序号去重）；STM32 解析 `g_net_proto_{major,minor,caps,bad,seen}`，主版本≠1 置 `g_net_proto_bad=1`；`proto<1.3` 自动退回无前缀旧命令格式。
+  - 命令序号 `#<seq>$?...`（位于 `$` 前，不参与 XOR）；STM32 对握手/逐城天气/`$?RADIO`/`$?BTF` OPEN/TEST/ABORT 的重试复用同一 seq；ESP32 收到重复 seq：有 `$!RS` 缓存则原样重放、**不重复执行**（`GET` 每次新 seq，对端按序号重发同块）；无 RS 缓存的重复（如 `?RD`）放行（幂等）。
+  - 测试钩子：`g_spi_sim_dead`（写 1 停 SPI 事务并立即降级，写 0 恢复探测）；新增 `tools/link_health_check.py`（V/D/F/H 全项回归）。
+- **上板实测**（固件 bin `dd62ca6a…` / elf `bdb0ce4b…`；text 1,695,476（+984 B）/ data 4,516 / bss 774,020（+96 B）；FLASH 1,700,000 B（81.06%））：
+  - 正常：`proto=1.3 caps=3 bad=0 seq_en=1`；`g_spi_healthy=1`、`alive_tx` 持续涨、`miss/degrade/err=0`；`spi_biz_check` PH0/1/2 PASS；`cmd_link_check --ping` P0/P1 PASS。
+  - 去重：新 `$?PING` 更新 `g_net_esp_uptime_ms`；`g_cmd_dup_req=1` 用同 seq 重发 → `g_cmd_rx +1` 而 `g_net_esp_uptime_ms` 不变（重放缓存响应，未重执行）。
+  - 回退/恢复：`g_spi_sim_dead=1` → `healthy=0`、`degrade_n+1`、`spi_tx` 冻结；`$?PING`/`$?RD` 经 UART8 成功（`uart_rx_bytes` 涨、`net_rd_pkts` 涨、`cmd_rx+1`）；写 0 → `healthy=1`、`recover_n+1`，`$?RD` 回到 SPI（`spi_rx_bytes` 涨）；全程 `g_fault=0`、`g_shell_rc=0`。`tools/link_health_check.py` 复跑 **PASS（0 失败）**。
+- **文档一致性**：`LICENSE.md`（ESP32 源码位置）、ESP32 `README.md` 口/脚表（SPI 主链路 + 命令口 GPIO22 + UART0 回退）、`CMakeLists.txt`/源码注释 v6.0.3→v6.1、`HARDWARE-UPLINK-STM32H7.md` 历史设计抬头、`docs/ESP32_LINK_PROTOCOL.md` 升 v1.3（§1.2 健康/回退、§2.2 序号去重、§4 版本表）、`docs/IMPROVEMENT_BACKLOG.md` 补 R2-P0 表与 P1-2 状态、中英 README 补 CI 三 job 说明。

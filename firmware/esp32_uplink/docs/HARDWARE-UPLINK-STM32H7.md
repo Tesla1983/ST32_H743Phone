@@ -1,5 +1,10 @@
 # ESP32(本项目) 作为 STM32H743VIT6 的 WiFi 模块 —— 硬件连线方案
 
+> ⚠ **历史设计（旧板，已弃用）**：本文的 `USART6(PC6/PC7)` 与 ESP32 `UART2(GPIO16/GPIO17)`
+> 是 2026-10 旧板方案。**现行接线**：SPI1 主链路（PA5/PA7/PB4/PC5/PC0 ↔ GPIO18/23/19/4/21）
+> + UART8 回退（PE1/PE0 ↔ GPIO22/GPIO1，921600）；以 `firmware/esp32_uplink/README.md`
+> 与仓库根 `README.md` 接线表为准。
+
 > 目标平台：**慧勤智远 STM32H743VIT6 V1.2 小系统板**（LQFP100）
 > WiFi 模块：**外挂 ESP32-D0WD-V3**（4 MB Flash，实测 STA MAC `C0:49:EF:B4:3F:BC`）
 > （本文为历史实测记录；串口号随主机变化，以实测 MAC 核对目标板）

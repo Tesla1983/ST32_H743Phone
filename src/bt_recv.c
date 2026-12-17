@@ -78,6 +78,7 @@ static uint32_t s_rx_base;      /* 发 GET 那一刻的 g_spi_rx_bytes（判"到
 static uint32_t s_req_test;
 static uint32_t s_req_w;
 static uint32_t s_req_h;
+static uint32_t s_req_seq;      /* OPEN/TEST 重发复用同一命令序号（v1.3 对端去重） */
 
 /* ---- 导入结果跟踪（2026-10-11）----
  *
@@ -390,7 +391,7 @@ static void finish_ok(void)
 
 static void send_open(void)
 {
-    (void)uart_link_cmd("?BTF", "OPEN");
+    (void)uart_link_cmd_ex("?BTF", "OPEN", &s_req_seq);
 }
 
 static void send_test(uint32_t w, uint32_t h)
@@ -407,7 +408,7 @@ static void send_test(uint32_t w, uint32_t h)
     for (const char* p = n2; *p != 0; ++p)      body[k++] = *p;
     body[k] = 0;
 
-    (void)uart_link_cmd("?BTF", body);
+    (void)uart_link_cmd_ex("?BTF", body, &s_req_seq);
 }
 
 /* 把"已发出的那条请求"再发一遍（超时重发用）。 */
@@ -465,6 +466,7 @@ static int begin(int test, uint32_t w, uint32_t h)
     s_req_test = (uint32_t)test;
     s_req_w    = w;
     s_req_h    = h;
+    s_req_seq  = 0u;                /* 新会话的新请求：分配新序号 */
     if (test) send_test(w, h);
     else      send_open();
     return 0;
@@ -503,8 +505,11 @@ int bt_recv_start_test(uint32_t w, uint32_t h)
 int bt_recv_abort(void)
 {
     if (s_state == BT_RECV_IDLE) return -1;
-    for (uint32_t i = 0u; i < ABORT_N; i++)
-        (void)uart_link_cmd("?BTF", "ABORT");
+    {
+        uint32_t aseq = 0u;         /* 连发 3 遍复用同一序号：对端只执行一次 ABORT、后两遍重放响应 */
+        for (uint32_t i = 0u; i < ABORT_N; i++)
+            (void)uart_link_cmd_ex("?BTF", "ABORT", &aseq);
+    }
     discard_sink();
     reset_session();
     g_bt_rc = -1;

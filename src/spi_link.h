@@ -61,7 +61,8 @@ int  spi_link_init(uint32_t baud_presc);
 /* 主循环里周期调用：跑一次业务事务（发命令 + 收数据）。 */
 void spi_link_poll(uint32_t now_ms);
 
-/* SPI 是否接管了业务链路（init 成功即视为接管）。uart_link_cmd 据此决定命令走 SPI 还是 UART。 */
+/* SPI 是否接管业务链路：init 成功 **且** 从机存活（v1.3 存活位）。
+ * uart_link_cmd 据此决定命令走 SPI 还是 UART8 回退。 */
 int  spi_link_active(void);
 
 /* 把一条命令（已组好帧、含 \r\n）的字节入队，等 spi_link_poll 在事务里发出。
@@ -88,5 +89,21 @@ extern volatile int      g_spi_err_code;
  * 运行期可写：SWD 写个 1 就能在不重烧固件的前提下回退。 */
 extern volatile uint32_t g_spi_burst;
 extern volatile uint32_t g_spi_cs_gap;   /* 连续事务之间 CS 高电平的空转次数（≈ n/133 µs）。 */
+
+/* ---- 链路健康 / 降级（v1.3，2026-12-18）----
+ * 从机 status bit1 恒 1 = "从机固件在线"；主机连续 SPI_LINK_TIMEOUT_MS 没见到
+ * 该位即降级：spi_link_active() 返 0 → 命令自动改走 UART8 回退通道；
+ * 降级期间每 SPI_LINK_PROBE_MS 仍发一笔探测，连续 SPI_LINK_RECOVER_N 笔见到
+ * alive 位即恢复（命令重新走 SPI）。从机侧在 SPI 静默 ~1 s 后自动把帧输出切回
+ * UART0，主机恢复 SPI 后自动切回 SPI（见 firmware/esp32_uplink/main/spi_link.c）。 */
+extern volatile int      g_spi_healthy;        /* 1=在线；0=已降级 */
+extern volatile uint32_t g_spi_miss_n;         /* 连续未收到存活位/失败的笔数 */
+extern volatile uint32_t g_spi_alive_tx_n;     /* 收到存活位的事务累计 */
+extern volatile uint32_t g_spi_degrade_n;      /* 降级次数 */
+extern volatile uint32_t g_spi_recover_n;      /* 恢复次数 */
+extern volatile uint32_t g_spi_degrade_ms;     /* 最近一次降级时的 now_ms（0=未降级过） */
+extern volatile uint32_t g_spi_last_alive_ms;  /* 最近一次收到存活位的 now_ms */
+extern volatile uint32_t g_spi_cmd_drop;       /* 降级时丢弃的未发命令字节 */
+extern volatile uint32_t g_spi_sim_dead;       /* SWD 测试钩子：写 1 模拟对端失联；写 0 恢复 */
 
 #endif /* SPI_LINK_H */

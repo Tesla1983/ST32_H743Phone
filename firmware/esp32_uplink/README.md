@@ -23,29 +23,22 @@ ESP32 作为 STM32H743 的无线协处理器：WiFi STA + 蓝牙 SPP + NTP / 天
 > ⚠ **别凭 COM 号认设备**：串口号随主机变化。烧录前先核对 MAC：
 > `python -m esptool --port COMn read-mac` → 必须是目标板的 STA MAC（本机实测 `c0:49:ef:b4:3f:bc`）。
 
-### 上行链路（→ STM32H743）：帧与日志分口
+### 上行链路（→ STM32H743）：SPI 主链路 + UART 回退（v1.3 起）
 
-本工程同时当 STM32H7 的 WiFi/时间/天气来源。**帧**（`$DT/$WD/$WF`）与**日志**
-走**两个不同的 UART**，由 `esp_log_set_vprintf()` 硬性分离：
+本工程同时当 STM32H7 的 WiFi/时间/天气/蓝牙文件来源。现行接线（与
+`docs/ESP32_LINK_PROTOCOL.md` §1 一致）：
 
-| 口 | 默认 | 脚 | 内容 |
-|---|---|---|---|
-| **帧口**（发帧 + 发命令响应） | UART0 | GPIO1(TX) / GPIO3(RX) | 只有 `$...,*HH\r\n` |
-| **命令口**（收 STM32 的 `$?` 命令） | UART2 的 RX | **GPIO16** | 只有来自 STM32 的命令 |
-| 日志口 | UART2 的 TX | GPIO17 | 只有 ESP_LOG |
+| 口 | 脚 | 内容 |
+|---|---|---|
+| **SPI1 从机（主链路）** | SCK=GPIO18 / MOSI=GPIO23 / MISO=GPIO19 / CS=GPIO4 / READY=GPIO21 | 帧、命令、响应、文件块（64 B 全双工事务；v1.3 起 `status bit1` 恒 1=从机存活） |
+| **帧回退口（UART0）** | TX=**GPIO1**（板标 TX/TX0）/ RX=GPIO3 | SPI 主机静默 >1 s 时帧输出**自动切回这里**；平时是日志口（`CONFIG_UPLINK_LOG_DEST_SAME=y`，`esp_log_set_vprintf` 重定向） |
+| **命令口（UART2 RX 重映射）** | **GPIO22**（`CONFIG_UPLINK_CMD_RX_GPIO=22`） | 收 STM32 UART8 回退命令 `$?PING / $?WEA / $?RADIO / $?BTF...` |
 
-默认把帧放 UART0，是因为**实测 STM32 的 PC7 接在 GPIO1**（开发板上标 "TX"）而不是
-GPIO17 —— 2026-10-09 之前界面上的时间其实是从 console 日志行里抠出来的。
-详见 `docs/UPLINK-NTP-WEATHER.md` 第六节（含板上取证原文与修完的实测数据）。
-切换端口改 Kconfig 即可，不用改代码。
-
-**命令口**（还没接线，可以先不管）：STM32 发 `$?PING` / `$?WEA` / `$?WGET,<id>,<url>`，
-本板回 `$!RS,...` 或 `$!BD,...` + 裸负载。默认收在 **GPIO16（板上标 RX2）**。
-⚠ **不要把它配成「与帧口相同」**：UART0 的 RX(GPIO3) 被板载 CH340 的 TX 驱动着，
-再挂上 STM32 的 TX 就是两个推挽驱动器抢同一条线。
-⚠ STM32 侧实测 `g_cmd_tx=3 / g_cmd_rx=0` ⇒ 那根线还没接；接好之前，
-「H7 复位后不必干等 30 分钟」由**每 60 秒重推缓存天气**兜底（实测复位后 39 s 拿到）。
-详见 `docs/UPLINK-NTP-WEATHER.md` 第九、十节。
+- 正常态：STM32 SPI1 主机每 ~5 ms 发起 64 B 事务；STM32 发命令经 SPI，ESP32 帧/响应进出站环（4 KB）。
+- 回退态：STM32 连续 1200 ms 未见 SPI 存活位 → 命令改走 UART8（PE1→GPIO22）；本板 SPI 静默 >1 s → 帧输出切回 UART0（GPIO1→STM32 PE0）。SPI 事务恢复后两端自动切回 SPI。
+- 诊断/测试钩子与自动切换实现见 `main/spi_link.c` 与 `src/spi_link.c`；验收脚本 `tools/link_health_check.py`。
+- ⚠ **不要把命令口配成「与帧口相同」**：UART0 的 RX(GPIO3) 被板载 CH340 的 TX 驱动着，再挂 STM32 的 TX 就是两个推挽驱动器抢同一条线。
+- 旧板（USART6/PC6-PC7、GPIO16）方案见 `docs/HARDWARE-UPLINK-STM32H7.md`（历史设计，已弃用）。
 
 波特率默认 **921600**（2026-10-09 由 115200 提速，为 `$!BD` 大块数据准备）。
 ⚠ **必须与 STM32 侧同时改**，只改一边 = 链路全断。

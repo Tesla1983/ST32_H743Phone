@@ -25,7 +25,7 @@
  * ---------------------------------------------------------------------------
  * 与旧版 ESP-IDF 的差异（写代码时踩过，记在这）
  * ---------------------------------------------------------------------------
- *   v6.0.3 **没有** `esp_spp_init()` 了，只有 `esp_spp_enhanced_init(const esp_spp_cfg_t*)`
+ *   v6.1 **没有** `esp_spp_init()` 了，只有 `esp_spp_enhanced_init(const esp_spp_cfg_t*)`
  *   （见 components/bt/host/bluedroid/api/include/api/esp_spp_api.h）。
  *   网上老例程一律写 esp_spp_init(ESP_SPP_MODE_CB)，照抄会编不过。
  * ============================================================================

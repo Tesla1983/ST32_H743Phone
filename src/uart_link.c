@@ -160,6 +160,17 @@ volatile uint8_t  g_cmd_body[UART_LINK_BODY_CAP];
 volatile uint32_t g_cmd_body_len;
 volatile uint32_t g_cmd_req;
 
+/* ---- 协议版本 / 命令序号（v1.3，2026-12-18）---- */
+volatile uint32_t g_cmd_seq          = 0;
+volatile uint32_t g_cmd_seq_en       = 0;
+volatile uint32_t g_net_proto_major  = 0;
+volatile uint32_t g_net_proto_minor  = 0;
+volatile uint32_t g_net_proto_caps   = 0;
+volatile uint32_t g_net_proto_bad    = 0;
+volatile uint32_t g_net_proto_seen   = 0;
+volatile uint32_t g_net_esp_uptime_ms = 0;
+volatile uint32_t g_cmd_dup_req      = 0;
+
 /* ★2026-10-10（P4）负载**收齐**计数与"本块 CRC 结论"。见 uart_link.h 的说明：
  * 头帧计数不能当"块到了"的判据（负载还在 35 笔 SPI 事务的路上）。 */
 volatile uint32_t g_cmd_bd_done;
@@ -278,6 +289,8 @@ static uint32_t s_cmd_done_t0; /* CMD_PH_DONE 冻结（g_cmd_rx==0）时基，�
 #define RADIO_RETRY_MAX  5u
 #define RADIO_RETRY_MS   500u
 static uint32_t s_radio_pend;      /* 0=无待确认  1=WiFi  2=BT */
+static uint32_t s_radio_pend_seq;  /* 同一条 RADIO 重试复用同一命令序号 */
+static uint32_t s_cmd_seq_phase;   /* 开机阶段内重试共用的命令序号（进新命令时清零） */
 static uint32_t s_radio_pend_on;   /* 期望状态 0/1 */
 static uint32_t s_radio_pend_t0;   /* 0=尚未装填，由 cmd_tick 首次看到时填 now_ms */
 static uint32_t s_radio_pend_tries;
@@ -362,7 +375,7 @@ static uint16_t crc16(const volatile uint8_t* d, uint32_t n)
  * body 为 NULL 或空串时不写逗号（$?PING*HH 而不是 $?PING,*HH）。
  * ⚠ 手写而不用 snprintf：不必为了 6 个字符把 printf 家族拖进固件。
  * 校验范围与对端一致：type（含前导 '?'）+ [','] + body。 */
-static int cmd_frame(char* out, int cap, const char* type, const char* body)
+static int cmd_frame(char* out, int cap, uint32_t seq, const char* type, const char* body)
 {
     static const char HEX[] = "0123456789ABCDEF";
     int      k = 0;
@@ -372,6 +385,19 @@ static int cmd_frame(char* out, int cap, const char* type, const char* body)
     if (out == NULL || cap < 8 || type == NULL)
         return -1;
 
+    /* v1.3 命令序号前缀 `#<seq>`：放在 '$' 之前，对端按行首到 '$' 之间解析。
+     * 不参与 XOR 校验（校验范围仍是 '$' 之后到 '*' 之前），旧解析器也天然忽略
+     * '$' 之前的内容 ⇒ 不破坏旧线格式。 */
+    if (seq != 0u)
+    {
+        char     d[12];
+        int      dn = 0;
+        uint32_t v  = seq;
+        do { d[dn++] = (char)('0' + (v % 10u)); v /= 10u; } while (v != 0u && dn < 10);
+        if (k + dn + 1 >= cap - 6) return -1;
+        out[k++] = '#';
+        while (dn > 0) { out[k++] = d[--dn]; }
+    }
     out[k++] = '$';
     for (const char* p = type; *p != 0; ++p)
     {
@@ -736,6 +762,26 @@ static int parse_frame(const uint8_t* line, uint32_t len)
     if (nf >= 3 && f[0][0] == '!' && f[0][1] == 'R' && f[0][2] == 'S')
     {
         g_cmd_rx++;
+        /* v1.3：$!RS,PING,1,<uptime_ms>,<proto "M.m">,<caps 十进制>
+         * 解析协议版本与能力位；主版本不匹配记 g_net_proto_bad（明确报告而非静默兼容）。 */
+        if (nf >= 6 && f[1][0] == 'P' && f[1][1] == 'I' && f[1][2] == 'N' && f[1][3] == 'G')
+        {
+            uint32_t maj = 0u, min = 0u;
+            const char* p = f[4];
+            while (*p >= '0' && *p <= '9') { maj = maj * 10u + (uint32_t)(*p - '0'); ++p; }
+            if (*p == '.')
+            {
+                ++p;
+                while (*p >= '0' && *p <= '9') { min = min * 10u + (uint32_t)(*p - '0'); ++p; }
+            }
+            g_net_esp_uptime_ms = to_u32(f[3]);
+            g_net_proto_major   = maj;
+            g_net_proto_minor   = min;
+            g_net_proto_caps    = to_u32(f[5]);
+            g_net_proto_bad     = (maj != 1u) ? 1u : 0u;
+            g_net_proto_seen++;
+            g_cmd_seq_en        = (maj == 1u && min >= 3u) ? 1u : 0u;
+        }
         /* f[1] = 命令名，f[2] = rc。只认"受理成功"（rc > 0）才推进状态机。 */
         if (nf >= 3 && f[1][0] == 'W' && f[1][1] == 'E' && f[1][2] == 'A')
         {
@@ -882,24 +928,43 @@ int uart_link_init(uint32_t baud)
  * 现在实测响应约 3.5 KB ⇒ 会被截到 2048，脚本按 2048 比对即可。 */
 #define CMD_TEST_URL  "http://t.weather.sojson.com/api/weather/city/101010100"
 
-int uart_link_cmd(const char* type, const char* body)
+int uart_link_cmd_ex(const char* type, const char* body, uint32_t* seq_slot)
 {
     /* ⚠ 缓冲长度账（2026-10-10 修过一个真 bug，别再改小）：
-     *   帧长 = 1($) + len(type) + [1(,) + len(body)] + 5(*HH\r\n\0)
+     *   帧长 = [#seq(≤11)] + 1($) + len(type) + [1(,) + len(body)] + 5(*HH\r\n\0)
      *   $?PING          → 1+5+5      = 11
      *   $?WEA           → 1+4+5      = 10
      *   $?WGET,1,<URL>  → 1+5+1+1+1+len(URL)+5
      *   测试 URL 55 字符 ⇒ **69 字节**；原来 out[64] 时 cmd_frame() 在
      *   k >= cap-6(=58) 处返回 -1 ⇒ **命令静默不发**，症状是 g_cmd_tx 不涨、
      *   对端 hex 里压根没有这一帧、P2 恒 FAIL。
-     *   ⇒ 取 256：允许 URL 最长 242 字符，够用；栈上 256 B 对主循环无压力。 */
-    char out[256];
-    int  n = cmd_frame(out, (int)sizeof(out), type, body);
+     *   ⇒ 取 256：允许 URL 最长 242 字符（减 #seq ≤11 仍够），栈上 256 B 无压力。 */
+    char     out[256];
+    uint32_t seq;
+
+    if (seq_slot != NULL)
+    {
+        if (*seq_slot == 0u)
+            *seq_slot = ++g_cmd_seq;
+        seq = *seq_slot;
+    }
+    else
+    {
+        seq = ++g_cmd_seq;
+    }
+    /* 对端还没报 1.3 ⇒ 不发送序号前缀（seq=0 组帧），并把 slot 归零以便升级后重新分配 */
+    if (g_cmd_seq_en == 0u)
+    {
+        seq = 0u;
+        if (seq_slot != NULL) { *seq_slot = 0u; }
+    }
+
+    int n = cmd_frame(out, (int)sizeof(out), seq, type, body);
     if (n <= 0)
         return -1;
     g_cmd_tx++;
-    /* SPI 已接管业务链路时，命令改走 SPI 命令环（由 spi_link_poll 在事务里发出）；
-     * 否则退回 UART 阻塞发送（UART 线没接时就是静默失败，与历史行为一致）。 */
+    /* SPI 已在线时，命令走 SPI 命令环（由 spi_link_poll 在事务里发出）；
+     * 降级/SPI 不可用时退回 UART8 阻塞发送（物理回退通道 PE1/PE0）。 */
     if (spi_link_active())
         (void)spi_link_cmd_enqueue(out);
     else
@@ -907,8 +972,23 @@ int uart_link_cmd(const char* type, const char* body)
     return n;
 }
 
+int uart_link_cmd(const char* type, const char* body)
+{
+    return uart_link_cmd_ex(type, body, NULL);
+}
+
 static void cmd_tick(uint32_t now_ms)
 {
+    /* ---- 测试钩子：用上一序号重发 $?PING（SWD 写 g_cmd_dup_req=1）----
+     * 对端 v1.3 收到重复 seq 会重放缓存响应而不重复执行；判据：g_net_esp_uptime_ms
+     * 与首次 PING 的读数完全相同（不重放则会对端重新执行、uptime 变晚）。 */
+    if (g_cmd_dup_req != 0u)
+    {
+        uint32_t seq = g_cmd_seq;
+        g_cmd_dup_req = 0u;
+        (void)uart_link_cmd_ex("?PING", NULL, &seq);
+    }
+
     /* ---- 脚本手工触发（g_cmd_req）：写 1/2/3，发完自动清 0 ---- */
     if (g_cmd_req != 0u)
     {
@@ -981,11 +1061,13 @@ static void cmd_tick(uint32_t now_ms)
             {
                 s_radio_pend_t0 = now_ms;
                 if (s_radio_pend == 1u)
-                    (void)uart_link_cmd("?RADIO",
-                                        s_radio_pend_on ? "WIFI,ON" : "WIFI,OFF");
+                    (void)uart_link_cmd_ex("?RADIO",
+                                           s_radio_pend_on ? "WIFI,ON" : "WIFI,OFF",
+                                           &s_radio_pend_seq);
                 else
-                    (void)uart_link_cmd("?RADIO",
-                                        s_radio_pend_on ? "BT,ON" : "BT,OFF");
+                    (void)uart_link_cmd_ex("?RADIO",
+                                           s_radio_pend_on ? "BT,ON" : "BT,OFF",
+                                           &s_radio_pend_seq);
             }
         }
     }
@@ -1011,7 +1093,8 @@ static void cmd_tick(uint32_t now_ms)
             s_cmd_phase = CMD_PH_PING;
             s_cmd_t0    = now_ms;
             s_cmd_try   = 0u;
-            (void)uart_link_cmd("?PING", NULL);
+            s_cmd_seq_phase = 0u;
+            (void)uart_link_cmd_ex("?PING", NULL, &s_cmd_seq_phase);
         }
         else if (now_ms - s_cmd_t0 > 10000u)
         {
@@ -1043,7 +1126,7 @@ static void cmd_tick(uint32_t now_ms)
                 break;
             }
             s_cmd_t0 = now_ms;
-            (void)uart_link_cmd("?PING", NULL);
+            (void)uart_link_cmd_ex("?PING", NULL, &s_cmd_seq_phase);
         }
         break;
 
@@ -1062,7 +1145,8 @@ static void cmd_tick(uint32_t now_ms)
             s_cmd_try   = 0u;
             s_cmd_wd0   = g_net_wd_pkts;
             g_cmd_weather_req++;
-            (void)uart_link_cmd("?WEA", NULL);
+            s_cmd_seq_phase = 0u;
+            (void)uart_link_cmd_ex("?WEA", NULL, &s_cmd_seq_phase);
             break;
         }
         if (now_ms - s_cmd_t0 > 2000u)
@@ -1076,7 +1160,8 @@ static void cmd_tick(uint32_t now_ms)
                 s_cmd_try   = 0u;
                 s_cmd_wd0   = g_net_wd_pkts;
                 g_cmd_weather_req++;
-                (void)uart_link_cmd("?WEA", NULL);
+                s_cmd_seq_phase = 0u;
+                (void)uart_link_cmd_ex("?WEA", NULL, &s_cmd_seq_phase);
                 break;
             }
             (void)BoardNet_QueryRadio();
@@ -1099,7 +1184,7 @@ static void cmd_tick(uint32_t now_ms)
             }
             s_cmd_t0 = now_ms;
             g_cmd_weather_req++;
-            (void)uart_link_cmd("?WEA", NULL);
+            (void)uart_link_cmd_ex("?WEA", NULL, &s_cmd_seq_phase);
         }
         break;
 
@@ -1165,7 +1250,8 @@ static void cmd_tick(uint32_t now_ms)
             g_city_req++;
             s_city_sent = 1;
             s_city_t0   = now_ms;
-            (void)uart_link_cmd("?WEA", s_city_key[g_city_idx]);
+            s_cmd_seq_phase = 0u;
+            (void)uart_link_cmd_ex("?WEA", s_city_key[g_city_idx], &s_cmd_seq_phase);
             break;
         }
         /* 本轮这一城回来了？判据是 gen 对得上（不是 valid —— 那可能是上轮旧值） */
@@ -1929,7 +2015,8 @@ int BoardNet_SetWifi(int on)
     s_radio_pend_on   = (uint32_t)(on ? 1 : 0);
     s_radio_pend_tries = 0u;
     s_radio_pend_t0   = 0u;          /* 由 cmd_tick 首次巡检时装填 */
-    return uart_link_cmd("?RADIO", on ? "WIFI,ON" : "WIFI,OFF");
+    s_radio_pend_seq  = 0u;          /* 新逻辑命令：分配新序号，重试复用 */
+    return uart_link_cmd_ex("?RADIO", on ? "WIFI,ON" : "WIFI,OFF", &s_radio_pend_seq);
 }
 
 int BoardNet_SetBt(int on)
@@ -1938,7 +2025,8 @@ int BoardNet_SetBt(int on)
     s_radio_pend_on   = (uint32_t)(on ? 1 : 0);
     s_radio_pend_tries = 0u;
     s_radio_pend_t0   = 0u;
-    return uart_link_cmd("?RADIO", on ? "BT,ON" : "BT,OFF");
+    s_radio_pend_seq  = 0u;
+    return uart_link_cmd_ex("?RADIO", on ? "BT,ON" : "BT,OFF", &s_radio_pend_seq);
 }
 
 /* 查询当前无线电状态（发 $?RD，对端回 $RD）。开机序列与周期重查各调一次。 */

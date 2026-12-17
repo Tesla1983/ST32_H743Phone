@@ -11,7 +11,7 @@
  *   - controller_enable 的模式用官方宏 BTDM_CONTROLLER_MODE_EFF（按 Kconfig 的
  *     BTDM_CTRL_MODE 自动选：BR_EDR_ONLY → ESP_BT_MODE_CLASSIC_BT）。
  *     本工程已编为 BR/EDR 单模以省 IRAM（SPP 只需经典 BT，不需要 BLE）。
- *   - 依据：ESP-IDF v6.0.3 esp_bt.h（esp_bt_controller_get_status / init / enable / disable /
+ *   - 依据：ESP-IDF v6.1 esp_bt.h（esp_bt_controller_get_status / init / enable / disable /
  *     deinit，以及 esp_bluedroid_*）。同一模式关后再开是官方支持的。
  *   - 必须在 nvs_flash_init() 之后调用（Bluedroid 依赖 NVS）。
  */

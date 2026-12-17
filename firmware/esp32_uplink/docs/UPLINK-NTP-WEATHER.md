@@ -226,7 +226,7 @@ void on_uart_idle(void)          /* USART6 IDLE 中断回调里调 */
 | `CONFIG_UPLINK_WEATHER_INTERVAL_S` | `1800` | 天气拉取间隔（请求接口） |
 | `CONFIG_UPLINK_WEATHER_REPUSH_S` | `60` | 缓存天气的**重推**间隔（不请求接口，只重发；0 = 不重推） |
 | `CONFIG_UPLINK_UART_BAUD` | `921600` | 波特率（帧口与日志口同速率）。⚠ 必须与 STM32 侧同时改 |
-| `CONFIG_UPLINK_CMD_PORT` | `OTHER` | 命令从哪个口的 RX 进（`OTHER`=UART2/GPIO16；⚠ 别选 `SAME`，见 9.3） |
+| `CONFIG_UPLINK_CMD_PORT` | `OTHER` | 命令从哪个口的 RX 进（现行 `CONFIG_UPLINK_CMD_RX_GPIO=22`，UART2 RX→GPIO22；⚠ 别选 `SAME`，见 9.3） |
 | `CONFIG_UPLINK_FRAME_PORT` | `UART0` | **帧**从哪一组脚发出去（另一口自动留给日志） |
 | `CONFIG_UPLINK_LOG_DEST` | `OTHER` | 日志落点：`OTHER`=帧口之外的另一口 / `NONE`=不占串口 / `UART0` / `UART2` |
 | `CONFIG_UPLINK_FRAME_LEADING_CRLF` | `y` | 每帧前补 `\r\n`，保证帧独占一行 |
@@ -274,7 +274,7 @@ I (62165694) wifi_sta: [状态] 已连接  ssid=ChinaNet-RdU7  ch=4  rssi=-78 dB
 | 口 | Kconfig | 默认 | 脚 |
 |---|---|---|---|
 | 帧口 | `CONFIG_UPLINK_FRAME_PORT` | **UART0** | GPIO1(TX) / GPIO3(RX) |
-| 日志口 | `CONFIG_UPLINK_LOG_DEST` | 帧口之外的另一口（= UART2） | GPIO17(TX) / GPIO16(RX) |
+| 日志口 | `CONFIG_UPLINK_LOG_DEST` | 现行 `SAME`（日志走 UART0/GPIO1；SPI 回退时与帧共用 UART0） | GPIO1(TX) / GPIO3(RX) |
 
 默认把帧放在 UART0，是因为**实测 PC7 就接在 GPIO1 上**——选它等于不用改线就能立刻干净。
 
