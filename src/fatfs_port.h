@@ -80,6 +80,13 @@ extern volatile uint32_t g_fs_cyc;         /* 整轮 DWT 周期数 */
 /* 自检入口（挂在主循环，写 g_fs_test=1 触发） */
 void fatfs_bench_poll(void);
 
+/* ---- 存储异常注入（tools/storage_recovery_check.py 用）----
+ * g_fs_io_fail > 0：接下来 N 次 disk_read/disk_write 直接返回 RES_ERROR
+ * （模拟卡接触不良 / 掉线），每命中一次减 1 并累加 g_fs_io_fail_hits；
+ * 0 = 正常。用于验证上层 I/O 失败时给出明确错误码、且异常消失后能自愈。 */
+extern volatile uint32_t g_fs_io_fail;
+extern volatile uint32_t g_fs_io_fail_hits;
+
 /* 供其它模块（图库导入、笔记落盘等）复用同一份挂载：
  * 已挂载就直接返回 0，未挂载则 f_mount 一次。返回 FRESULT（0 = FR_OK）。
  * 为什么不各模块自己 f_mount：FATFS 对象里有 512 B 的扇区窗口 win[]，

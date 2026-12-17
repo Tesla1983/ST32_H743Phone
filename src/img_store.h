@@ -66,6 +66,7 @@
 
 #define IMG_MAGIC       0x4947u             /* 'IG'（小端存进 flash） */
 #define IMG_FLAG_VALID  0x0001u
+#define IMG_FLAG_CRC    0x0002u             /* flags bit1=1：bits2..15 = 14 位 CRC（新写入条目都带） */
 
 #define IMG_PATH_MAX    64u
 
@@ -268,5 +269,20 @@ int  img_store_next_valid(int from);
 extern volatile uint32_t g_img_del_req;
 extern volatile int      g_img_del_rc;
 extern volatile int      g_img_del_next;
+
+/* ---- 存储异常/掉电恢复验收的故障注入（tools/storage_recovery_check.py 用）----
+ * 真实掉电会把 16 B 索引条目写成"半条"（magic/flags 已落、字段还是垃圾）
+ * 或位翻转导致字段看似合法但校验不过。SWD 无法直接写外部 QSPI，所以由固件
+ * 在空闲拍按下面参数把一条**故意构造的坏索引**写到 W25Q128 索引扇区：
+ *   g_img_inj_kind = 0：无请求（常态）
+ *   g_img_inj_kind = 1：撕裂条目 —— magic/flags=VALID（旧格式无 CRC），off/len/w/h 为垃圾
+ *   g_img_inj_kind = 2：结构合法但 CRC 错 —— flags 带 CRC 位、值不对
+ *   g_img_inj_kind = 3：旧固件写的合法条目（flags 仅 VALID、字段合法）——验证向后兼容
+ *   g_img_inj_slot ：目标槽位（0..255）
+ *   g_img_inj_rc   ：0=写入成功；2=忙（导入中拒绝）；其他=QSPI 返回码
+ * 处理完自动把 g_img_inj_kind 清 0。 */
+extern volatile uint32_t g_img_inj_kind;
+extern volatile uint32_t g_img_inj_slot;
+extern volatile uint32_t g_img_inj_rc;
 
 #endif /* IMG_STORE_H */

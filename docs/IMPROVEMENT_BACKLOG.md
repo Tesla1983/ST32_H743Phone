@@ -68,6 +68,6 @@
 | # | 项 | 动作 / 验收 | 状态 |
 |---|---|---|---|
 | R3-P1-A | **Flash/RAM 分区预算进 CI** | 新增 `ci/check_size_budget.py` + `ci/size_budget.json` + `docs/SIZE_BUDGET.md`：STM32（FLASH 2 MB、DTCM heap0 门槛 36 KB、AXI heap1 门槛 128 KB、SRAM1~4 90% 红线、段重叠/越界硬断言）与 ESP32（factory 2 MB 分区 85% 红线、分区表不越 4 MB、IRAM 97% / DRAM 94% / RTC SLOW 95% 红线）双侧闸门；CI `build` 与 `esp32-build` job 各加一步；纯 Python ELF 解析不依赖交叉工具链 | ✅ 已实施 |
-| R3-P1-B | **存储异常与掉电恢复测试** | 针对 TF 卡/FatFs + W25Q128 图库索引，补故障注入（SWD 注错/写一半/坏索引/掉电复位）与恢复验收脚本；必要时修恢复路径 | ⏳ 进行中 |
+| R3-P1-B | **存储异常与掉电恢复测试** | 图库索引加 CRC14 + 结构校验（坏条目按空槽、旧格式 flags=0x0001 兼容）；修 `pick_new_note` 把 f_stat I/O 错误当空号导致覆盖旧笔记；`g_img_inj_*` / `g_fs_io_fail` 故障注入；`tools/storage_recovery_check.py` 4 组用例板上全 PASS（坏条目拒收/旧格式兼容、导入中途复位、卡上半截文件、FatFs I/O 注入自愈），详见 `docs/STORAGE_RECOVERY.md` | ✅ 已实施（2026-12-18） |
 | R3-P1-C | **JPEG 大图长图切片耗时优化** | 最坏切片 ~98 ms 超音频环余量 ≈84 ms；把单拍擦写/转码拆到预算内，回归 `img_slice_check.py` / 音频 0 欠载 | ⏳ 待开始 |
 | R3-P1-D | **真实功能：联系/任务持久化 + 聊天应用** | 通讯录/待办落盘（TF/QSPI 持久化 + 掉电安全）与聊天应用真实消息流 | ⏳ 待开始 |

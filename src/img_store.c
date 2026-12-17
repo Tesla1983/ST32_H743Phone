@@ -84,6 +84,11 @@ volatile uint32_t g_img_del_req  = 0xFFFFFFFFu;   /* 0xFFFFFFFF = 无请求；�
 volatile int      g_img_del_rc   = -1;            /* 0 成功；1 忙；3 flash 写失败 */
 volatile int      g_img_del_next = -1;            /* 删完后下一个有效槽位 */
 
+/* 存储异常/掉电恢复验收的故障注入（见 img_store.h 说明）。 */
+volatile uint32_t g_img_inj_kind = 0;
+volatile uint32_t g_img_inj_slot = 0;
+volatile uint32_t g_img_inj_rc   = 0xFFFFFFFFu;
+
 /* ---- 分片状态机诊断（P1-1，2026-12-16）----
  * 背景：img_store_poll 原来是阻塞式一次性跑完（大图几秒，主循环/触摸/渲染全停）。
  * 现在 BMP/JPEG 导入拆成可恢复状态机：每次 img_store_poll 只推进一个"切片"
@@ -140,6 +145,98 @@ static void wr16(uint8_t *p, uint16_t v)
 }
 
 /* ===========================================================================
+ * 索引条目的完整性与恢复（P1-B，2026-12-18）
+ *
+ * 【为什么不能只判 magic + VALID】（掉电/位翻转会产生"半条"）
+ *   写索引是 16 B 一次页编程：若在编程中途掉电（或电源塌陷只写进去几个字节），
+ *   可能出现 magic+flags 已落、off/len/w/h 还是 0xFF / 0 / 垃圾的条目。
+ *   旧代码只认 `magic == IMG_MAGIC && flags & VALID`，会把这种条目当有效：
+ *     · off/len 溢出/越界 ⇒ 相册按垃圾地址读 XIP，显示花屏/越界；
+ *     · idx_alloc_in 把垃圾当成已占用 ⇒ 图库"莫名没空间"或分配重叠覆盖别的图。
+ *   同样，位翻转也可能把合法条目改出一个非法宽高。
+ *
+ * 【判据】`img_entry_ok()` 对每条索引做结构性校验：
+ *     ① magic + VALID；
+ *     ② 若 flags 带 CRC 位（新固件写的条目）：bits2..15 必须等于 14 位 CRC；
+ *        旧固件写的条目 flags 仅 0x0001（CRC 位=0）⇒ 只做结构校验（向后兼容，
+ *        不破坏已存图库，不要求重新灌图）；
+ *     ③ off 按 4 KB 对齐、off < 数据区、len ∈ (0, 数据区−off]、w/h > 0、
+ *        len == w*h*2（用 64 位算，防 16 位宽高乘积溢出）——BMP/JPEG 输出都满足。
+ *   坏条目一律按"空槽"处理：不计入张数、不参与占用/去重/分配，下次导入直接复用。
+ *
+ * 【CRC 覆盖范围】除 flags 两个字节（字节 2..3）以外的 14 字节，
+ *   CRC-16/CCITT-FALSE（poly 0x1021 初值 0xFFFF）取低 14 位放 bits2..15。
+ *   flags 自己不能进 CRC（否则自指），但 VALID/CRC 位被篡改会表现为
+ *   CRC 位=0 的"假旧条目"或 CRC 值不匹配；前者还要过 ③ 的结构校验，
+ *   撕裂/翻转随机字节几乎不可能同时凑过全部字段约束。
+ * =========================================================================== */
+
+static uint16_t img_entry_crc(const uint8_t *e)
+{
+    uint16_t crc = 0xFFFFu;
+    uint32_t i;
+
+    for (i = 0u; i < IMG_ENTRY_BYTES; i++)
+    {
+        uint32_t b = 0u;
+        if (i != 2u && i != 3u)
+        {
+            crc ^= (uint16_t)((uint16_t)e[i] << 8);
+            for (b = 0u; b < 8u; b++)
+            {
+                crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u)
+                                      : (uint16_t)(crc << 1);
+            }
+        }
+    }
+    return (uint16_t)(crc & 0x3FFFu);
+}
+
+static int img_entry_ok(const uint8_t *e)
+{
+    uint16_t magic, flags, w, h;
+    uint32_t off, len;
+
+    magic = rd16(e);
+    flags = rd16(e + 2u);
+    off   = rd32(e + 4u);
+    len   = rd32(e + 8u);
+    w     = rd16(e + 12u);
+    h     = rd16(e + 14u);
+
+    if ((magic != IMG_MAGIC) || ((flags & IMG_FLAG_VALID) == 0u)) { return 0; }
+
+    if ((flags & IMG_FLAG_CRC) != 0u)
+    {
+        uint16_t crc_stored = (uint16_t)((flags >> 2) & 0x3FFFu);
+        if (crc_stored != img_entry_crc(e)) { return 0; }
+    }
+
+    if ((w == 0u) || (h == 0u)) { return 0; }
+    if ((off & (IMG_BLK - 1u)) != 0u) { return 0; }
+    if ((off >= IMG_DATA_SIZE) || (len == 0u) || (len > (IMG_DATA_SIZE - off))) { return 0; }
+    if ((uint64_t)w * (uint64_t)h * 2u != (uint64_t)len) { return 0; }
+    return 1;
+}
+
+/* 按新格式（含 CRC）编码一条索引条目；off/len/w/h 由调用方保证合法。 */
+static void img_entry_encode(uint8_t *e, uint32_t off, uint32_t len,
+                             uint32_t w, uint32_t h)
+{
+    uint16_t crc;
+
+    memset(e, 0, IMG_ENTRY_BYTES);
+    wr16(e + 0u,  IMG_MAGIC);
+    wr32(e + 4u,  off);
+    wr32(e + 8u,  len);
+    wr16(e + 12u, (uint16_t)w);
+    wr16(e + 14u, (uint16_t)h);
+    crc = img_entry_crc(e);   /* flags 字节不参与 CRC，先算后写 */
+    wr16(e + 2u,  (uint16_t)(IMG_FLAG_VALID | IMG_FLAG_CRC |
+                             (uint16_t)((crc & 0x3FFFu) << 2)));
+}
+
+/* ===========================================================================
  * 查询接口
  * =========================================================================== */
 
@@ -150,7 +247,7 @@ int img_store_count(void)
     for (i = 0u; i < IMG_MAX_SLOTS; i++)
     {
         const uint8_t *e = XIP_PTR(IMG_IDX_ADDR + i * IMG_ENTRY_BYTES);
-        if ((rd16(e) == IMG_MAGIC) && ((rd16(e + 2u) & IMG_FLAG_VALID) != 0u))
+        if (img_entry_ok(e))
         {
             n++;
         }
@@ -165,7 +262,7 @@ int img_store_slot_info(uint32_t slot, uint32_t *off, uint32_t *len,
 
     if (slot >= IMG_MAX_SLOTS) { return 1; }
     e = XIP_PTR(IMG_IDX_ADDR + slot * IMG_ENTRY_BYTES);
-    if ((rd16(e) != IMG_MAGIC) || ((rd16(e + 2u) & IMG_FLAG_VALID) == 0u))
+    if (!img_entry_ok(e))
     {
         return 2;
     }
@@ -195,7 +292,7 @@ int img_store_next_valid(int from)
     for (i = 0u; i < IMG_MAX_SLOTS; i++)
     {
         const uint8_t *e = XIP_PTR(IMG_IDX_ADDR + s * IMG_ENTRY_BYTES);
-        if ((rd16(e) == IMG_MAGIC) && ((rd16(e + 2u) & IMG_FLAG_VALID) != 0u))
+        if (img_entry_ok(e))
         {
             return (int)s;
         }
@@ -243,7 +340,7 @@ static uint32_t idx_free_in(const uint8_t *base)
     for (i = 0u; i < IMG_MAX_SLOTS; i++)
     {
         const uint8_t *e = base + i * IMG_ENTRY_BYTES;
-        if ((rd16(e) == IMG_MAGIC) && ((rd16(e + 2u) & IMG_FLAG_VALID) != 0u))
+        if (img_entry_ok(e))
         {
             uint32_t end = rd32(e + 4u) + rd32(e + 8u);
             if (end > high) { high = end; }
@@ -256,14 +353,14 @@ static uint32_t idx_free_in(const uint8_t *base)
     {
         const uint8_t *e = base + i * IMG_ENTRY_BYTES;
         uint32_t off_i, prev_end, j, start, gap;
-        if ((rd16(e) != IMG_MAGIC) || ((rd16(e + 2u) & IMG_FLAG_VALID) == 0u)) { continue; }
+        if (!img_entry_ok(e)) { continue; }
         off_i = rd32(e + 4u);
         prev_end = 0u;
         for (j = 0u; j < IMG_MAX_SLOTS; j++)
         {
             const uint8_t *f = base + j * IMG_ENTRY_BYTES;
             uint32_t off_f, end_f;
-            if ((rd16(f) == IMG_MAGIC) && ((rd16(f + 2u) & IMG_FLAG_VALID) != 0u))
+            if (img_entry_ok(f))
             {
                 off_f = rd32(f + 4u);
                 end_f = off_f + rd32(f + 8u);
@@ -324,7 +421,7 @@ static uint32_t idx_used_in(const uint8_t *base)
     for (i = 0u; i < IMG_MAX_SLOTS; i++)
     {
         const uint8_t *e = base + i * IMG_ENTRY_BYTES;
-        if ((rd16(e) == IMG_MAGIC) && ((rd16(e + 2u) & IMG_FLAG_VALID) != 0u))
+        if (img_entry_ok(e))
         {
             uint32_t end = rd32(e + 4u) + rd32(e + 8u);
             if (end > mx) { mx = end; }
@@ -364,7 +461,7 @@ static uint32_t idx_alloc_in(const uint8_t *base, uint32_t need)
         for (i = 0u; i < IMG_MAX_SLOTS; i++)
         {
             const uint8_t *e = base + i * IMG_ENTRY_BYTES;
-            if ((rd16(e) == IMG_MAGIC) && ((rd16(e + 2u) & IMG_FLAG_VALID) != 0u))
+            if (img_entry_ok(e))
             {
                 uint32_t s = rd32(e + 4u);
                 len = rd32(e + 8u);
@@ -504,7 +601,7 @@ static int find_duplicate_of(uint32_t slot, uint32_t off, uint32_t len,
         int      same = 1;
 
         if (i == slot) { continue; }
-        if ((rd16(e) != IMG_MAGIC) || ((rd16(e + 2u) & IMG_FLAG_VALID) == 0u)) { continue; }
+        if (!img_entry_ok(e)) { continue; }
         if ((uint32_t)rd16(e + 12u) != w || (uint32_t)rd16(e + 14u) != h) { continue; }
         l2 = rd32(e + 8u);
         if (l2 != len) { continue; }
@@ -637,7 +734,7 @@ static uint32_t bmp_begin(void)
     for (slot = 0u; slot < IMG_MAX_SLOTS; slot++)
     {
         const uint8_t *e = s_blk + slot * IMG_ENTRY_BYTES;
-        if (!((rd16(e) == IMG_MAGIC) && ((rd16(e + 2u) & IMG_FLAG_VALID) != 0u)))
+        if (!img_entry_ok(e))
         {
             break;
         }
@@ -784,13 +881,7 @@ static uint32_t bmp_finish(void)
         }
     }
 
-    memset(e, 0, sizeof(e));
-    wr16(e + 0u,  IMG_MAGIC);
-    wr16(e + 2u,  IMG_FLAG_VALID);
-    wr32(e + 4u,  s_is.slot_off);
-    wr32(e + 8u,  s_is.out_len);
-    wr16(e + 12u, (uint16_t)s_is.out_w);
-    wr16(e + 14u, (uint16_t)s_is.out_h);
+    img_entry_encode(e, s_is.slot_off, s_is.out_len, s_is.out_w, s_is.out_h);
 
     q = qspi_write(e, IMG_IDX_ADDR + s_is.slot * IMG_ENTRY_BYTES, IMG_ENTRY_BYTES);
     g_img_qspi_rc = (uint32_t)q;
@@ -1476,7 +1567,7 @@ static uint32_t jpeg_begin(void)
     for (slot = 0u; slot < IMG_MAX_SLOTS; slot++)
     {
         const uint8_t *e = s_blk + slot * IMG_ENTRY_BYTES;
-        if (!((rd16(e) == IMG_MAGIC) && ((rd16(e + 2u) & IMG_FLAG_VALID) != 0u)))
+        if (!img_entry_ok(e))
         {
             break;
         }
@@ -1655,13 +1746,7 @@ static uint32_t jpeg_finalize(void)
         return RC_JPEG_SHORT;
     }
 
-    memset(e, 0, sizeof(e));
-    wr16(e + 0u,  IMG_MAGIC);
-    wr16(e + 2u,  IMG_FLAG_VALID);
-    wr32(e + 4u,  s_j.slot_off);
-    wr32(e + 8u,  s_j.out_len);
-    wr16(e + 12u, (uint16_t)s_j.w);
-    wr16(e + 14u, (uint16_t)s_j.h);
+    img_entry_encode(e, s_j.slot_off, s_j.out_len, s_j.w, s_j.h);
 
     (void)qspi_exit_mmap();
     (void)qspi_read(s_line, IMG_DATA_ADDR + s_j.slot_off, 256u);
@@ -1850,7 +1935,7 @@ void img_store_poll(void)
     }
 
     /* 空闲且没有新请求：快速返回 */
-    if (g_img_del_req == 0xFFFFFFFFu && mode == 0u) { return; }
+    if (g_img_del_req == 0xFFFFFFFFu && mode == 0u && g_img_inj_kind == 0u) { return; }
 
     /* ---- SWD 手工删除（同步；忙时拒绝）----
      * 删除只改写 16 B 索引：一次 qspi_write 至多含一次扇区擦除（~45 ms），
@@ -1872,6 +1957,67 @@ void img_store_poll(void)
         {
             g_img_del_rc   = 0;
             g_img_del_next = img_store_next_valid((int)s);
+        }
+        img_note_slice_cyc(DWT->CYCCNT - t0);
+    }
+
+    /* ---- 存储异常注入（同步；忙时拒绝）：模拟掉电写一半 / 位翻转 / 旧格式条目 ---- */
+    if (g_img_inj_kind != 0u)
+    {
+        uint32_t kind = g_img_inj_kind;
+        uint32_t slot = g_img_inj_slot;
+        uint8_t  e[IMG_ENTRY_BYTES];
+        int      q;
+
+        g_img_inj_kind = 0u;
+        if ((g_img_busy != 0u) || (slot >= IMG_MAX_SLOTS) || (kind > 3u))
+        {
+            g_img_inj_rc = (g_img_busy != 0u) ? 2u : 3u;
+        }
+        else
+        {
+            memset(e, 0, sizeof(e));
+            wr16(e + 0u, IMG_MAGIC);
+            if (kind == 1u)
+            {
+                /* 模拟掉电写一半：magic/flags 已落（旧格式无 CRC），字段还是垃圾 */
+                wr16(e + 2u, IMG_FLAG_VALID);
+                wr32(e + 4u, 0x12345670u);   /* 未按 4 KB 对齐 + 越界 */
+                wr32(e + 8u, 0x7FFFFFFFu);
+                wr16(e + 12u, 0x1234u);
+                wr16(e + 14u, 0x5678u);
+            }
+            else if (kind == 2u)
+            {
+                /* 结构合法但 CRC 错（模拟位翻转 / 半条带 CRC） */
+                uint16_t crc;
+                wr32(e + 4u, 0u);
+                wr32(e + 8u, 16u);
+                wr16(e + 12u, 2u);
+                wr16(e + 14u, 4u);
+                crc = (uint16_t)(img_entry_crc(e) ^ 0x0001u);
+                wr16(e + 2u, (uint16_t)(IMG_FLAG_VALID | IMG_FLAG_CRC |
+                                        (uint16_t)((crc & 0x3FFFu) << 2)));
+            }
+            else
+            {
+                /* kind=3：旧固件写的合法条目（无 CRC 位，结构合法）——向后兼容用例 */
+                wr16(e + 2u, IMG_FLAG_VALID);
+                wr32(e + 4u, 0u);
+                wr32(e + 8u, 16u);
+                wr16(e + 12u, 2u);
+                wr16(e + 14u, 4u);
+            }
+
+            q = qspi_exit_mmap();
+            if (q == QSPI_OK)
+            {
+                (void)qspi_read(s_line, IMG_DATA_ADDR, 256u);
+                q = qspi_write(e, IMG_IDX_ADDR + slot * IMG_ENTRY_BYTES,
+                               IMG_ENTRY_BYTES);
+            }
+            (void)qspi_enter_mmap();
+            g_img_inj_rc = (uint32_t)q;
         }
         img_note_slice_cyc(DWT->CYCCNT - t0);
     }
@@ -2324,10 +2470,12 @@ int BoardNote_Load(int i, char* out, int n)
     return (int)br;
 }
 
-/* 挑一个没被占用的 note<N>.txt（N 从 0 往上找，最多 100 个）。 */
+/* 挑一个没被占用的 note<N>.txt（N 从 0 往上找，最多 100 个）。
+ * 返回 0 = 可用；-1 = 100 个编号都被占；-2 = f_stat 出错（非 FR_NO_FILE，见内注）。 */
 static int pick_new_note(char* full, int n)
 {
     FILINFO fi;
+    FRESULT fr;
     int     k;
     int     j;
 
@@ -2345,8 +2493,15 @@ static int pick_new_note(char* full, int n)
         { const char* ext = ".txt"; j = 0; while (ext[j] != 0 && p < n - 1) { full[p++] = ext[j]; ++j; } }
         full[p] = 0;
 
-        if (f_stat(full, &fi) != FR_OK)
-            return 0;                       /* 不存在 ⇒ 可以用 */
+        fr = f_stat(full, &fi);
+        if (fr == FR_OK) { continue; }      /* 已存在 ⇒ 试下一个编号 */
+        if (fr == FR_NO_FILE) { return 0; } /* 确实不存在 ⇒ 可以用 */
+        /* ⚠ 其他 FRESULT（FR_DISK_ERR 等）**不能**当成"不存在"：
+         * 否则一次 I/O 抖动就会把已有 noteNN.txt 当成空号，随后
+         * f_open(FA_CREATE_ALWAYS) 直接覆盖用户的旧笔记（2026-12-18 实测：
+         * 注入一次盘读失败时 g_note_rc 竟返回 0，旧笔记被静默顶掉）。 */
+        g_note_fs_rc = (uint32_t)fr;
+        return -2;
     }
     return -1;
 }
@@ -2373,7 +2528,13 @@ int BoardNote_Save(int i, const char* text)
     }
     else
     {
-        if (pick_new_note(full, (int)sizeof(full)) != 0) { g_note_rc = -5; return -5; }
+        int pr = pick_new_note(full, (int)sizeof(full));
+        if (pr != 0)
+        {
+            /* -1=编号耗尽；-2=f_stat I/O 失败（g_note_fs_rc 为 FRESULT） */
+            g_note_rc = (pr == -2) ? -9 : -5;
+            return (int)g_note_rc;
+        }
     }
 
     fr = f_open(&f, full, (uint8_t)(FA_WRITE | FA_CREATE_ALWAYS));

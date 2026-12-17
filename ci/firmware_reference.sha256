@@ -2465,6 +2465,9 @@
 # 【2026-12-18 P0：SPI 存活位/降级恢复 + $?PING 协议 v1.3 + #seq 命令去重】
 # text 1,694,492 → 1,695,476（+984 B）；data +8；bss 773,924 → 774,020（+96）；
 # FLASH 1,700,000 B（81.06%）。验证：link_health_check.py PASS（版本/去重/回退/恢复）、
-# spi_biz_check PH0-2 PASS、cmd_link_check P0/P1 PASS；宿主 ci_check_host 通过。
-dd62ca6aa233b9bb2d5145f303e96684a17c002e9c857d546d32e13dab431c0f  ymgui-h743.bin
-bdb0ce4ba05ffd964415a9e0e21a95f588a8229cc763eb41ec43dc2ec320cdd6  ymgui-h743.elf
+# 【2026-12-18 P1-B：图库索引 CRC14+结构校验/旧格式兼容 + 笔记 f_stat 错误不再当空号 + 存储异常注入】
+# text 1,695,476 -> 1,695,876（+400 B）；data +0；bss 774,020 -> 774,036（+16）；
+# FLASH 1,700,400 B（81.08%）。验证：storage_recovery_check.py 4 组全 PASS（坏条目拒收/
+# 旧格式兼容/导入掉电/半截文件/IO 注入自愈）、img_slice_check.py PASS、verify_board_image 全量一致。
+ef110854c7c33dec4d1e48da8f5f66d4abc7246e2c9bd8715dbe0a1af7fa29b2  ymgui-h743.bin
+d6eaf859997f7255cdbd9c423260226a68298a05da65cf078ff5ed45afaa6e6e  ymgui-h743.elf

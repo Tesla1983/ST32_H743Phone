@@ -34,6 +34,8 @@ volatile uint32_t g_fs_unlink_rc  = 0xFFFFFFFFu;
 volatile uint32_t g_fs_free_kb    = 0;
 volatile uint32_t g_fs_getfree_rc = 0xFFFFFFFFu;
 volatile uint32_t g_fs_cyc        = 0;
+volatile uint32_t g_fs_io_fail    = 0;    /* 存储异常注入：见 fatfs_port.h */
+volatile uint32_t g_fs_io_fail_hits = 0;
 
 /* FatFs 的工作对象。放 DTCM 的 .bss（轮询模式下没有 DMA 可达性要求）：
  *   FATFS 含 512 B 的扇区窗口 win[]，FIL 含 512 B 的私有读写窗口 buf[]。 */
@@ -73,6 +75,12 @@ DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count)
     {
         return RES_PARERR;
     }
+    if (g_fs_io_fail != 0u)
+    {
+        g_fs_io_fail--;
+        g_fs_io_fail_hits++;
+        return RES_ERROR;
+    }
     return (sd_read_blocks((uint32_t)sector, (uint32_t)count, buff) == 0)
            ? RES_OK : RES_ERROR;
 }
@@ -82,6 +90,12 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count)
     if ((pdrv != 0u) || (buff == NULL) || (count == 0u))
     {
         return RES_PARERR;
+    }
+    if (g_fs_io_fail != 0u)
+    {
+        g_fs_io_fail--;
+        g_fs_io_fail_hits++;
+        return RES_ERROR;
     }
     return (sd_write_blocks((uint32_t)sector, (uint32_t)count, buff) == 0)
            ? RES_OK : RES_ERROR;
