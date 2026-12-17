@@ -17,6 +17,7 @@
 
 #include "qspi_port.h"
 #include "stm32h7xx_hal.h"
+#include <string.h>
 
 /* ===================== 指令表（厂商 norflash.h 原样）===================== */
 #define CMD_WRITE_ENABLE      0x06u
@@ -97,10 +98,38 @@ volatile uint32_t g_qspi_erase_cnt    = 0;
 volatile uint32_t g_qspi_busy_snap    = 0;
 volatile uint32_t g_qspi_err_cnt      = 0;
 
+/* ---- 写扇区分段耗时（P1-C，2026-12-18）----
+ * 为什么量它：分片导入的单拍上限 = 一次 qspi_write（4 KB 读-改-擦-写回）。
+ * 板上最坏拍到过 ~98 ms > 音频环余量 ≈84 ms；只看到总时长分不清是
+ * "读 4 KB / 扇区擦除 / 16 页编程"哪一段出的尖峰，所以分段各记 last+max。
+ * 除数是 HCLK 400 MHz（同 main.c 的 g_dwt_hz）。SAT 换算为 ms。 */
+#define QSPI_CYC_PER_MS 400000u
+volatile uint32_t g_qspi_wr_ms_total_last = 0;
+volatile uint32_t g_qspi_wr_ms_total_max  = 0;
+volatile uint32_t g_qspi_wr_ms_read_max   = 0;
+volatile uint32_t g_qspi_wr_ms_erase_max  = 0;
+volatile uint32_t g_qspi_wr_ms_prog_max   = 0;
+volatile uint32_t g_qspi_wr_ms_erase_last = 0;
+volatile uint32_t g_qspi_wr_ms_prog_last  = 0;
+volatile uint32_t g_qspi_wr_erase_cnt     = 0;
+volatile uint32_t g_qspi_wr_ms_max_at     = 0;   /* 最坏那次：读/擦/写各自的 ms */
+volatile uint32_t g_qspi_wr_max_read      = 0;
+volatile uint32_t g_qspi_wr_max_erase     = 0;
+volatile uint32_t g_qspi_wr_max_prog      = 0;
+
+static uint32_t qspi_cyc_ms(uint32_t cyc)
+{
+    return cyc / QSPI_CYC_PER_MS;
+}
+
 /* 读写回环共用的两块 256B 缓冲 + 整扇区暂存（写前"读-改-擦-写回"要用） */
 static uint8_t s_ind[VERIFY_CHUNK];
 static uint8_t s_xip[VERIFY_CHUNK];
 static uint8_t s_sector[SECTOR_SIZE];
+
+/* 分段写状态（qspi_write_begin → qspi_write_prog）：待页编程的扇区号。 */
+static uint32_t s_split_busy   = 0u;
+static uint32_t s_split_sector = 0u;
 
 /* 当前是否处于 memory-mapped 模式。indirect 操作前会自动退出映射，
  * 避免"映射模式下发 indirect 命令"这种必错的用法。 */
@@ -498,11 +527,15 @@ int qspi_write(const uint8_t *buf, uint32_t addr, uint32_t len)
 {
     uint32_t a = addr;
     uint32_t rest = len;
+    uint32_t t_all = DWT->CYCCNT;
+    uint32_t rd_ms = 0u, er_ms = 0u, pr_ms = 0u;
+    uint32_t t0;
 
     if ((buf == NULL) || (len == 0u) || (addr + len > QSPI_XIP_SIZE))
     {
         return QSPI_ERR_PARAM;
     }
+    if (s_split_busy != 0u) { return QSPI_ERR_STATE; }
     if (qspi_ensure_indirect() != QSPI_OK) { return QSPI_ERR_STATE; }
 
     while (rest > 0u)
@@ -517,7 +550,9 @@ int qspi_write(const uint8_t *buf, uint32_t addr, uint32_t len)
         if (n > rest) { n = rest; }
 
         /* 先读整扇区（擦完就全是 0xFF 了，必须用擦除前这份，否则会丢掉扇区里其它数据） */
+        t0 = DWT->CYCCNT;
         rc = qspi_read(s_sector, sector * SECTOR_SIZE, SECTOR_SIZE);
+        rd_ms += qspi_cyc_ms(DWT->CYCCNT - t0);
         if (rc != QSPI_OK) { return rc; }
 
         for (i = 0u; i < n; i++)
@@ -535,17 +570,128 @@ int qspi_write(const uint8_t *buf, uint32_t addr, uint32_t len)
             {
                 s_sector[off + i] = buf[len - rest + i];
             }
+            t0 = DWT->CYCCNT;
             rc = qspi_erase_sector(sector);
+            er_ms += qspi_cyc_ms(DWT->CYCCNT - t0);
             if (rc != QSPI_OK) { return rc; }
+            t0 = DWT->CYCCNT;
             rc = qspi_write_nocheck(s_sector, sector * SECTOR_SIZE, SECTOR_SIZE);
+            pr_ms += qspi_cyc_ms(DWT->CYCCNT - t0);
             if (rc != QSPI_OK) { return rc; }
+            g_qspi_wr_erase_cnt++;
         }
         /* 不需要擦除说明这段本来就是要写的内容，直接跳过 */
 
         a    += n;
         rest -= n;
     }
+
+    {
+        uint32_t tot = qspi_cyc_ms(DWT->CYCCNT - t_all);
+        g_qspi_wr_ms_total_last = tot;
+        g_qspi_wr_ms_erase_last = er_ms;
+        g_qspi_wr_ms_prog_last  = pr_ms;
+        if (er_ms > g_qspi_wr_ms_erase_max) { g_qspi_wr_ms_erase_max = er_ms; }
+        if (pr_ms > g_qspi_wr_ms_prog_max)  { g_qspi_wr_ms_prog_max  = pr_ms; }
+        if (rd_ms > g_qspi_wr_ms_read_max)  { g_qspi_wr_ms_read_max  = rd_ms; }
+        if (tot > g_qspi_wr_ms_total_max)
+        {
+            g_qspi_wr_ms_total_max = tot;
+            g_qspi_wr_ms_max_at    = 0;
+            g_qspi_wr_max_read     = rd_ms;
+            g_qspi_wr_max_erase    = er_ms;
+            g_qspi_wr_max_prog     = pr_ms;
+        }
+    }
     return QSPI_OK;
+}
+
+/* ---- 分段写（见 qspi_port.h 说明）：begin 只读+比对+擦，prog 只页编程 ---- */
+int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len)
+{
+    uint32_t sector, off, i;
+    uint32_t t0, rd_ms, er_ms;
+    int need_erase = 0;
+    int rc;
+
+    if ((buf == NULL) || (len == 0u) || (len > SECTOR_SIZE) ||
+        (addr + len > QSPI_XIP_SIZE))
+    {
+        return QSPI_ERR_PARAM;
+    }
+    if (((addr % SECTOR_SIZE) + len) > SECTOR_SIZE)
+    {
+        return QSPI_ERR_PARAM;          /* 跨扇区：调用方应拆成两次 */
+    }
+    if (s_split_busy != 0u) { return QSPI_ERR_STATE; }
+
+    rc = qspi_ensure_indirect();
+    if (rc != QSPI_OK) { return rc; }
+
+    sector = addr / SECTOR_SIZE;
+    off    = addr % SECTOR_SIZE;
+
+    t0 = DWT->CYCCNT;
+    if ((off == 0u) && (len == SECTOR_SIZE))
+    {
+        /* 整扇区覆盖：旧内容不需要保留，省掉 4 KB 读 */
+        memcpy(s_sector, buf, SECTOR_SIZE);
+        need_erase = 1;
+    }
+    else
+    {
+        rc = qspi_read(s_sector, sector * SECTOR_SIZE, SECTOR_SIZE);
+        rd_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
+        if (rd_ms > g_qspi_wr_ms_read_max) { g_qspi_wr_ms_read_max = rd_ms; }
+        if (rc != QSPI_OK) { return rc; }
+        for (i = 0u; i < len; i++)
+        {
+            if (s_sector[off + i] != buf[i]) { need_erase = 1; break; }
+        }
+        if (need_erase != 0) { memcpy(s_sector + off, buf, len); }
+    }
+    if (need_erase == 0) { return QSPI_OK; }   /* 内容相同 ⇒ 无需写 */
+
+    t0 = DWT->CYCCNT;
+    rc = qspi_erase_sector(sector);
+    er_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
+    g_qspi_wr_ms_erase_last = er_ms;
+    if (er_ms > g_qspi_wr_ms_erase_max) { g_qspi_wr_ms_erase_max = er_ms; }
+    if (rc != QSPI_OK) { return rc; }
+
+    s_split_sector = sector;
+    s_split_busy   = 1u;
+    return 1;
+}
+
+int qspi_write_prog(void)
+{
+    uint32_t t0, pr_ms;
+    int rc;
+
+    if (s_split_busy == 0u) { return QSPI_ERR_STATE; }
+    rc = qspi_ensure_indirect();
+    if (rc != QSPI_OK) { s_split_busy = 0u; return rc; }
+
+    /* 老坑：刚做过大量 XIP 读就立刻间接命令会超时 ⇒ 退映射后先做一次小读探路 */
+    {
+        uint8_t probe;
+        rc = qspi_read(&probe, s_split_sector * SECTOR_SIZE, 1u);
+        if (rc != QSPI_OK) { s_split_busy = 0u; return rc; }
+    }
+
+    t0 = DWT->CYCCNT;
+    rc = qspi_write_nocheck(s_sector, s_split_sector * SECTOR_SIZE, SECTOR_SIZE);
+    pr_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
+    g_qspi_wr_ms_prog_last = pr_ms;
+    if (pr_ms > g_qspi_wr_ms_prog_max) { g_qspi_wr_ms_prog_max = pr_ms; }
+    s_split_busy = 0u;
+    return rc;
+}
+
+void qspi_write_cancel(void)
+{
+    s_split_busy = 0u;
 }
 
 /* ===================== memory-mapped（XIP）===================== */

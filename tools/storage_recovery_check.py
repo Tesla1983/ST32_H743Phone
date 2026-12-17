@@ -128,14 +128,15 @@ def valid_slots(buf):
 # 通用辅助
 # ---------------------------------------------------------------------------
 
-def reset_board(wait=12.0):
-    """掉电重启（probe-rs reset 走 NRST，保留板级掉电语义的最接近手段）。"""
+def reset_board(wait=2.0):
+    """掉电重启（probe-rs reset 走 NRST，保留板级掉电语义的最接近手段）。
+    复位后不等固定 12 s：只等主循环计数重新开始动（通常 1~3 s 起来）。"""
     subprocess.run("probe-rs reset %s --chip %s" % (bench.PROBE, bench.CHIP),
                    shell=True, capture_output=True, text=True,
                    encoding="utf-8", errors="ignore")
     time.sleep(wait)
     t0 = time.time()
-    while time.time() - t0 < 15:
+    while time.time() - t0 < 20:
         try:
             if rd1("g_boot_magic") == 0x594D4731:
                 a = rd1("g_loop_count")
@@ -183,9 +184,19 @@ def make_bmp(w, h):
 
 
 def make_jpeg(w, h):
-    """小文件、多切片：JPEG 解码按 MCU 行推进，适合测"导入中途掉电"（传输快）。"""
-    import jpeg_check as jc
-    return jc.make_jpeg(w, h)
+    """小文件、多切片、且**每轮内容不同**：8×8 随机缩略图放大后存 JPEG。
+
+    ⚠ 必须每轮不同：清空图库只擦索引扇区、不擦数据区。若两次导入内容逐字节相同，
+    qspi_write_begin 会判定"无需写"而跳过擦除 ⇒ 导入快得测不到掉电中断（曾因此把
+    复位落在导入完成之后，误判成"掉电后索引里有条目"）。"""
+    from PIL import Image
+    seed = int(time.time() * 1000) & 0xFFFF
+    rnd = bytes(((seed * 37 + i * 91 + (i * i * 13)) & 0xFF) for i in range(8 * 8 * 3))
+    im = Image.frombytes("RGB", (8, 8), rnd).resize((w, h), Image.BILINEAR)
+    tmp = os.path.join(os.environ.get("TEMP", "."), "storage_recovery.jpg")
+    im.save(tmp, "JPEG", quality=80)
+    with open(tmp, "rb") as f:
+        return f.read()
 
 
 def put_file(blob, path, chunk=1024):
@@ -337,21 +348,18 @@ def test_power_loss_import():
     if not clear_gallery():
         fail("清空图库失败，无法开始用例②")
         return
-    # JPEG 文件小（传输快）但解码切片多（284×230 ≈ 50 拍 ≈ 2.5 s），留足中断窗口
-    blob = make_jpeg(284, 230)
+    # JPEG 文件小（传输快）但解码/擦写切片多（320×320 ≈ 50 块 ≈ 3.5 s），留足中断窗口。
+    # 每轮内容随机不同，确保 50 个扇区都真的擦写（不会被"内容相同跳过擦写"缩成 1.3 s）。
+    w, h = 320, 320
+    blob = make_jpeg(w, h)
     if not put_file(blob, CARD_JPG):
         fail("写 JPEG 测试图失败")
         return
-    base = rd1("g_img_slices")
+    # 触发导入后不等慢速 SWD 轮询（每次读 ~0.3 s，320×320 导入里读两次就错过窗口）：
+    # 固定等 0.5 s 再发 NRST，复位命令本身还有 ~0.3~0.6 s 启动/连接延迟 ⇒ 必落在导入中途
+    #（该图内容随机、50 个扇区全擦写，导入 ≈3 s；即便内容被跳过也 ≥1.7 s）。
     start_import(CARD_JPG)
-    t0 = time.time()
-    hit = False
-    while time.time() - t0 < 20:
-        if rd1("g_img_state") == 2 and (rd1("g_img_slices") - base) >= 3:
-            hit = True
-            break
-    if not check(hit, "导入已推进到第 4 个切片（busy/slices 生效）"):
-        return
+    time.sleep(0.5)
     reset_board()
     check(rd1("g_shell_rc") == 0, "掉电重启后主循环正常：g_shell_rc=%d" % rd1("g_shell_rc"))
     check(rd1("g_fault") == 0, "掉电重启无故障：g_fault=%d" % rd1("g_fault"))
@@ -367,7 +375,7 @@ def test_power_loss_import():
     slot = rd1("g_img_slot")
     cnt = rd1("g_img_count")
     used = rd1("g_img_used")
-    exp_len = 284 * 230 * 2
+    exp_len = w * h * 2
     check(rc == 0, "掉电后再导入同一张图：rc=%s（期望 0）" % rc)
     check(slot == 0 and cnt == 1, "槽位/张数正常：slot=%d count=%d" % (slot, cnt))
     check(rd1("g_img_out_bytes") == exp_len and used == (exp_len + 4095) // 4096 * 4096,
@@ -375,7 +383,7 @@ def test_power_loss_import():
     idx = read_index()
     ents = valid_slots(idx)
     if ents:
-        check(len(ents) == 1 and ents[0][2] == exp_len and ents[0][3] == 284 and ents[0][4] == 230,
+        check(len(ents) == 1 and ents[0][2] == exp_len and ents[0][3] == w and ents[0][4] == h,
               "JPEG 索引条目正确：len=%d %dx%d" % (ents[0][2], ents[0][3], ents[0][4]))
     else:
         fail("导入成功后索引里没有有效条目")

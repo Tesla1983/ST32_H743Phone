@@ -69,5 +69,5 @@
 |---|---|---|---|
 | R3-P1-A | **Flash/RAM 分区预算进 CI** | 新增 `ci/check_size_budget.py` + `ci/size_budget.json` + `docs/SIZE_BUDGET.md`：STM32（FLASH 2 MB、DTCM heap0 门槛 36 KB、AXI heap1 门槛 128 KB、SRAM1~4 90% 红线、段重叠/越界硬断言）与 ESP32（factory 2 MB 分区 85% 红线、分区表不越 4 MB、IRAM 97% / DRAM 94% / RTC SLOW 95% 红线）双侧闸门；CI `build` 与 `esp32-build` job 各加一步；纯 Python ELF 解析不依赖交叉工具链 | ✅ 已实施 |
 | R3-P1-B | **存储异常与掉电恢复测试** | 图库索引加 CRC14 + 结构校验（坏条目按空槽、旧格式 flags=0x0001 兼容）；修 `pick_new_note` 把 f_stat I/O 错误当空号导致覆盖旧笔记；`g_img_inj_*` / `g_fs_io_fail` 故障注入；`tools/storage_recovery_check.py` 4 组用例板上全 PASS（坏条目拒收/旧格式兼容、导入中途复位、卡上半截文件、FatFs I/O 注入自愈），详见 `docs/STORAGE_RECOVERY.md` | ✅ 已实施（2026-12-18） |
-| R3-P1-C | **JPEG 大图长图切片耗时优化** | 最坏切片 ~98 ms 超音频环余量 ≈84 ms；把单拍擦写/转码拆到预算内，回归 `img_slice_check.py` / 音频 0 欠载 | ⏳ 待开始 |
+| R3-P1-C | **JPEG 大图长图切片耗时优化** | 4 KB 扇区写拆两拍（`qspi_write_begin` 擦除 / `qspi_write_prog` 页编程，BMP/JPEG 状态机各加 `wr_stage`）；去重前置到写索引之前（消除 rc=17 时同拍两次擦除 ≈98 ms）；音频泵每拍最多补两块并补齐残余（擦写拍 50~63 ms 时环不再累积下降）。实测：JPEG 284×230 切片 49~51 ms、擦 47~49 / 写 7~8 ms；重复导入 50 ms（修前 97~98）；`img_slice_check` PASS（26 拍/51 ms/像素 0 失配）、`jpeg_check` PASS（误差与改前一致）、`loop_concurrency_check --no-bt` PASS（音频欠载 0）；详见 `docs/MAIN_LOOP_LATENCY_PLAN.md` §9 | ✅ 已实施（2026-12-18） |
 | R3-P1-D | **真实功能：联系/任务持久化 + 聊天应用** | 通讯录/待办落盘（TF/QSPI 持久化 + 掉电安全）与聊天应用真实消息流 | ⏳ 待开始 |

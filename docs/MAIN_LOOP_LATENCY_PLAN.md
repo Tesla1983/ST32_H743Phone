@@ -258,3 +258,61 @@ python tools/loop_concurrency_check.py --keep-gallery   # 不清空图库（计�
 - `IMG max 55 ms（>2ms 13 次）`、`WAV 11 ms`、`RENDER 9 ms`、热路径 6 槽 `max_ms=0`；
 - `loop busy max 66 ms / over16=2`、`g_tick_ms_max=67`、`g_tick_ms_over20=2`；
 - 导入 `rc=0 / out_bytes=49152 / slices=14 / 图库 0→1`；触摸 `home_index 0→1`、`busy_ticks/refr=13/13`；`g_fault=0`、`g_shell_rc=0`。
+
+---
+
+## 9. P1-C 图像写扇区切片拆分与音频补数（2026-12-18）
+
+### 9.1 原因定位（先量后改）
+
+给 `qspi_write` 增加分段耗时（`g_qspi_wr_ms_*`、`g_qspi_wr_max_*`）并新增
+`tools/jpeg_slice_probe.py`，在同一张 284×230 JPEG（每轮随机内容、全扇区擦写）上连测：
+
+| 段落 | 耗时 |
+|---|---:|
+| 4 KB 读（整扇区覆盖时直接跳过） | <1 ms |
+| 扇区擦除（含忙等待） | **46~49 ms** |
+| 16 页编程（256 B×16） | **7~8 ms** |
+| 一次 `qspi_write` 合计 | 54~56 ms |
+
+⇒ 旧「单拍 = 擦除 + 页编程」≈56 ms；而历史最坏 **97~98 ms** 的根因另行定位到
+**重复导入（rc=17）收尾**：旧流程先写新索引条目（索引扇区擦除 ~48 ms），再
+`img_store_delete()` 写 0 删除同一条目（同扇区再擦除 ~48 ms），两次 `qspi_write`
+落在同一拍。板上对重复导入实测 `g_img_slice_ms_max = 97~98 ms`（`touch_probe --immediate`）。
+
+### 9.2 改动
+
+1. **把 4 KB 扇区写拆成两拍**（`src/qspi_port.c/.h`）：
+   - `qspi_write_begin(buf, addr, len)`：读-比对-擦除（整扇区覆盖时省掉 4 KB 读）；
+     返回 `0`=内容相同无需写、`1`=已擦除待页编程、`<0`=错误；
+   - `qspi_write_prog()`：只做 16 页编程（退映射+1 字节探测读后写，沿用旧安全序列）；
+   - `qspi_write_cancel()`：异常收尾清挂起状态（`img_finish` 统一调用）。
+   - 约束：单次写入 ≤4 KB 且不跨扇区（BMP/JPEG 块写、尾块、16 B 索引都满足）。
+2. **BMP / JPEG 状态机**（`src/img_store.c`）：
+   - `ImgSlice_t.wr_stage` / `JpegCtx.wr_stage+wr_len+rem_n`：擦除拍结束返回，下一拍只页编程；
+   - JPEG 行跨 4 KB 块边界的余量存 `s_jrem[640]`（`.bss_img`，SRAM1 +640 B）；
+   - 去掉 `slice_flushed` 单拍限制，改为「本拍触发过一次擦除即让出」。
+3. **去重前置**：`bmp_finish` / `jpeg_finalize` 先 `find_duplicate_of()`，重复时直接返回
+   rc=17、**不写索引**（未写索引的槽位仍为空，数据区空块与删除后状态一致），
+   消除两次擦除同拍。
+4. **音频补数加强**（`src/audio_out.c`）：擦写拍让主循环单拍 ~50~63 ms，而原泵每拍最多补
+   一块（半环 4096 半字 = 42 ms）⇒ 平均拍长连续 >42 ms 时环单调下降至见底（实测并发
+   压测 `g_ao_under_dma=3~6`、`ring_min=0`）。改为每拍最多补两块：第一块仍按原阈值
+   （空间 ≥半环才读卡，正常 16 ms 节拍读卡频率不变），其后把残余空间（≥128 半字）也
+   用小补数补满（可补到半环），等效每拍补数上限 84 ms；退役无用的 `pump_quarter()`。
+5. **诊断**（`src/qspi_port.c`）：`g_qspi_wr_ms_total_last/max`、`g_qspi_wr_ms_erase_max`、
+   `g_qspi_wr_ms_prog_max`、`g_qspi_wr_ms_read_max`、`g_qspi_wr_max_*`、`g_qspi_wr_erase_cnt`。
+
+### 9.3 实测（P1-C 固件，FLASH 1,701,440 B / 81.13%）
+
+| 用例 | 结果 |
+|---|---|
+| `tools/jpeg_slice_probe.py`（284×230×4 轮全擦写） | 切片上限 **49~51 ms**（分段前 55~57）；擦除 max 47~49 ms、页编程 max 7~8 ms；rc=0 |
+| 重复导入（rc=17） | `g_img_slice_ms_max = 50 ms`（修前 97~98 ms）；count 不变、dup_skip+1 |
+| `tools/img_slice_check.py`（192×128 BMP） | PASS：26 拍（原 14）、切片上限 **51 ms**、像素失配 0、去重 rc=17 count 1→1 |
+| `tools/jpeg_check.py` | PASS：240×180 误差 3.51 / 284×230 误差 3.61（与改前逐项一致）、640×480 rc=7 |
+| `tools/loop_concurrency_check.py --no-bt` | **PASS 0 失败**：`g_ao_under_dma=0 / g_ao_underrun=0 / g_wav_underrun=0`；IMG max 52 ms、WAV max 26 ms、RENDER 9 ms、loop busy 62 ms、tick 63 ms；触摸 `home_index 0→1`；rc=0、slices=26、busy/refr=25/25、`g_fault=0` |
+| `tools/storage_recovery_check.py` | P1-C 后回归通过（320×320 JPEG 中途复位用例已适配分片节拍） |
+
+备注：`g_perf_svc_ms_max` 的 WAV 由改前 14~20 ms 升到 26 ms（长拍后补两块、SD 读 2 次），
+换来连续擦写期间环不再下降；WAV 不在热路径（>2 ms 计数只作 WARN，不判 FAIL）。

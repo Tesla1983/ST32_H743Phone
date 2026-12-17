@@ -2468,6 +2468,11 @@
 # 【2026-12-18 P1-B：图库索引 CRC14+结构校验/旧格式兼容 + 笔记 f_stat 错误不再当空号 + 存储异常注入】
 # text 1,695,476 -> 1,695,876（+400 B）；data +0；bss 774,020 -> 774,036（+16）；
 # FLASH 1,700,400 B（81.08%）。验证：storage_recovery_check.py 4 组全 PASS（坏条目拒收/
-# 旧格式兼容/导入掉电/半截文件/IO 注入自愈）、img_slice_check.py PASS、verify_board_image 全量一致。
-ef110854c7c33dec4d1e48da8f5f66d4abc7246e2c9bd8715dbe0a1af7fa29b2  ymgui-h743.bin
-d6eaf859997f7255cdbd9c423260226a68298a05da65cf078ff5ed45afaa6e6e  ymgui-h743.elf
+# 【2026-12-18 P1-C：4KB 扇区写拆两拍（擦除/页编程切片）+ 去重前置免双擦 + 音频泵每拍补两块】
+# text 1,695,876 -> 1,696,916（+1,040 B）；data +0；bss 774,036 -> 774,748（+712，含 .bss_img s_jrem 640B）；
+# SRAM1 101,088 -> 101,728（+640，s_jrem）；DTCM 静态 43,452 -> 43,520；FLASH 1,701,440 B（81.13%）。
+# 验证：jpeg_slice_probe 切片 49~51ms（擦 47~49/写 7~8）；重复导入 50ms（修前 97~98）；
+# img_slice_check PASS（26 拍/51ms/像素 0 失配）；jpeg_check PASS（误差 3.51/3.61）；
+# loop_concurrency --no-bt PASS（音频 0 欠载）；storage_recovery 4 组 PASS；verify_board_image 全量一致。
+473e79406368a25f2edec65444263c83911ad892458dab998a4ba85ba42b0f39  ymgui-h743.bin
+bcf02f35bea92b9f21e23713dae4864e4bc24d5aebac61aea2612a39b776b73f  ymgui-h743.elf

@@ -648,6 +648,7 @@ typedef struct
     uint32_t out_w, out_h, out_len;
     uint32_t slot, slot_off, nblk;
     uint32_t k;            /* 下一块序号（按处理顺序 0..nblk-1）*/
+    uint32_t wr_stage;     /* P1-C：1 = 当前块扇区已擦除，下一拍只做页编程 */
     uint32_t blk_first;
     int      bdir;
     int      topdown;
@@ -779,6 +780,29 @@ static uint32_t bmp_step(void)
 
     g_img_step = STEP_IMPORT;
 
+    /* ---- P1-C 分段写第二拍：扇区已在上一拍擦好，这一拍只做 16 页编程（~8 ms）----
+     * 不在这里叠加擦除（~48 ms）：单拍峰值从"擦+写 ~56 ms"拆成两个独立切片，
+     * 给音频环 84 ms 余量留出擦除抖动空间。s_blk 内容保持当前块不变。 */
+    if (s_is.wr_stage == 1u)
+    {
+        q = qspi_write_prog();
+        g_img_qspi_rc = (uint32_t)q;
+        if (q != QSPI_OK)
+        {
+            g_img_qdiag[0] = k;
+            g_img_qdiag[1] = (uint32_t)q;
+            g_img_qdiag[2] = IMG_DATA_ADDR + s_is.slot_off;
+            (void)qspi_enter_mmap();
+            (void)f_close(&s_fil);
+            return RC_QSPI;
+        }
+        s_is.wr_stage = 0u;
+        g_img_qdiag[0] = k + 1u;
+        s_is.k = k + 1u;
+        (void)qspi_enter_mmap();
+        return IMG_RUNNING;
+    }
+
     /* 显式退映射 + 探测读：老实现踩过"刚做过大量 XIP 读就直接让 qspi_write
      * 内部退映射 ⇒ 命令超时"，这里每拍都按同样安全序列来。 */
     q = qspi_exit_mmap();
@@ -848,9 +872,9 @@ static uint32_t bmp_step(void)
     s_is.cur    = cur;
     s_is.seeked = seeked;
 
-    q = qspi_write(s_blk, IMG_DATA_ADDR + s_is.slot_off + bstart, bend - bstart);
+    q = qspi_write_begin(s_blk, IMG_DATA_ADDR + s_is.slot_off + bstart, bend - bstart);
     g_img_qspi_rc = (uint32_t)q;
-    if (q != QSPI_OK)
+    if (q < 0)
     {
         g_img_qdiag[0] = k;
         g_img_qdiag[1] = (uint32_t)q;
@@ -859,6 +883,14 @@ static uint32_t bmp_step(void)
         (void)f_close(&s_fil);
         return RC_QSPI;
     }
+    if (q == 1)
+    {
+        /* 已擦除：本拍到此为止（页编程下一拍），k 暂不前进 */
+        s_is.wr_stage = 1u;
+        (void)qspi_enter_mmap();
+        return IMG_RUNNING;
+    }
+    /* q==0：扇区内容本来就相同，无需擦写 */
     g_img_qdiag[0] = k + 1u;
     s_is.k = k + 1u;
     (void)qspi_enter_mmap();
@@ -873,13 +905,22 @@ static uint32_t bmp_finish(void)
     (void)f_close(&s_fil);
 
     g_img_step = STEP_INDEX;
+
+    /* P1-C：先去重再写索引。原先是"先写索引→发现重复→再写 0 删除"：
+     * 两次 qspi_write 各含一次扇区擦除（~48 ms×2 ≈ 98 ms）落在同一拍里，
+     * 超过音频环余量；实测重复导入单拍 97~98 ms。重复时本就不该写索引，
+     * 未写索引 ⇒ 槽位仍为空、数据区那块成为无引用空洞（与删除后的状态一致）。 */
+    if (find_duplicate_of(s_is.slot, s_is.slot_off, s_is.out_len,
+                          s_is.out_w, s_is.out_h) != 0)
     {
-        int rq = qspi_exit_mmap();
-        if (rq == QSPI_OK)
-        {
-            (void)qspi_read(s_line, IMG_DATA_ADDR + s_is.slot_off, 256u);
-        }
+        g_img_dup_skip++;
+        g_img_used = used_bytes();
+        g_img_slot = s_is.slot;
+        return RC_DUP;
     }
+
+    (void)qspi_exit_mmap();
+    (void)qspi_read(s_line, IMG_DATA_ADDR + s_is.slot_off, 256u);
 
     img_entry_encode(e, s_is.slot_off, s_is.out_len, s_is.out_w, s_is.out_h);
 
@@ -888,16 +929,6 @@ static uint32_t bmp_finish(void)
     if (q != QSPI_OK) { (void)qspi_enter_mmap(); return RC_QSPI; }
 
     (void)qspi_enter_mmap();
-
-    if (find_duplicate_of(s_is.slot, s_is.slot_off, s_is.out_len,
-                          s_is.out_w, s_is.out_h) != 0)
-    {
-        (void)img_store_delete(s_is.slot);
-        g_img_dup_skip++;
-        g_img_used = used_bytes();
-        g_img_slot = s_is.slot;
-        return RC_DUP;
-    }
     g_img_used = used_bytes();
     return 0u;
 }
@@ -1050,12 +1081,22 @@ typedef struct
     volatile uint32_t paused_out;   /* 1 = 输出块就绪，等主循环消费 s_jyuv */
     uint32_t yrow;         /* 当前 s_jyuv 块内已处理到第几行 */
     uint32_t final_stage;  /* 收尾阶段（0 = 还没收尾准备）*/
-    uint32_t slice_flushed;/* 本拍是否已做过一次 QSPI 写 */
+    /* ---- P1-C 分段写（2026-12-18）----
+     * 一块 4 KB 输出拆成两拍：wr_stage=1 表示"扇区已擦除、待页编程"，
+     * 下一拍只做页编程并把 written += wr_len、blk_n 归零（再补上跨块行余量 rem_n）。
+     * 目的：单拍不同时承担 48 ms 擦除 + 8 ms 页编程，给音频环 84 ms 余量留擦除抖动空间。 */
+    uint32_t wr_stage;
+    uint32_t wr_len;
+    uint32_t rem_n;        /* 行尾跨块暂存在 s_jrem 的字节数（≤ w*2）*/
     uint32_t t_start;      /* 解码起点（超时判据，DWT）*/
     uint32_t hs_dec;       /* HAL_JPEG_Init / Decode_IT 返回值留证 */
 } JpegCtx;
 
 static JpegCtx s_j;
+
+/* 一行 RGB565 跨过 4 KB 块边界时，余下字节暂存这里，等下一页编程完后补回 s_blk。 */
+__attribute__((section(".bss_img"), aligned(32)))
+static uint8_t s_jrem[2u * JPEG_MAX_W];
 
 volatile uint32_t g_jpeg_diag[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 volatile uint32_t g_jpeg_swap    = 0;
@@ -1118,30 +1159,45 @@ static uint16_t jpeg_yuv_px(int y, int cb, int cr)
     return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 }
 
-/* 把 s_blk 里的 n 字节写进 W25（每次写前退映射 + 探测读，同 BMP）。 */
-static int jpeg_flush(uint32_t n)
+/* 记录一次 QSPI 分段写失败并返回 -1（调用方转 jpeg_fail(RC_QSPI)）。 */
+static int jpeg_qspi_err(int q, uint32_t addr)
 {
+    s_j.qspi_err   = q;
+    g_img_qspi_rc  = (uint32_t)q;
+    g_img_qdiag[1] = (uint32_t)q;
+    g_img_qdiag[2] = addr;
+    return -1;
+}
+
+/* s_j.slot_off 按 4 KB 对齐；written 每次 +4 KB（整块）或收尾尾块 / 跨块余量，
+ * 故每次写入都不跨扇区（qspi_write_begin 也有跨扇区参数检查兜底）。 */
+static int jpeg_write_begin(uint32_t n)
+{
+    uint32_t addr = IMG_DATA_ADDR + s_j.slot_off + s_j.written;
     int q;
 
+    /* 沿用旧 jpeg_flush 的安全序列：显式退映射 + 探测读再发间接写（老坑：大量
+     * XIP 读后直接写会命令超时；虽然分段后每拍先退映射，但探测读成本仅 ~1 ms）。 */
     (void)qspi_exit_mmap();
-    (void)qspi_read(s_line, IMG_DATA_ADDR + s_j.slot_off + s_j.written, 256u);
+    (void)qspi_read(s_line, addr, 256u);
 
-    q = qspi_write(s_blk, IMG_DATA_ADDR + s_j.slot_off + s_j.written, n);
-    g_img_qspi_rc = (uint32_t)q;
-    if (q != QSPI_OK)
+    q = qspi_write_begin(s_blk, addr, n);
+    if (q < 0) { return jpeg_qspi_err(q, addr); }
+    if (q == 1)
     {
-        s_j.qspi_err   = q;
-        g_img_qdiag[1] = (uint32_t)q;
-        g_img_qdiag[2] = IMG_DATA_ADDR + s_j.slot_off + s_j.written;
-        return -1;
+        s_j.wr_stage = 1u;
+        s_j.wr_len   = n;
+        return 1;
     }
+    /* 内容相同：逻辑上等同写完 */
     s_j.written += n;
     s_j.blk_n    = 0u;
     return 0;
 }
 
-/* 把 nbytes 追加进 s_blk，攒满 4 KB 就写一次 W25。
- * 返回 0 = 正常；非 0 = QSPI 写失败（s_j.qspi_err 里也记一份）。 */
+/* 把 nbytes 追加进 s_blk，攒满 4 KB 就触发一次分段写第一拍（擦除）。
+ * 返回：0 = 正常且本行全部装下/内容相同跳过；1 = 已擦除待页编程（本行余下字节
+ *       已存入 s_jrem，调用方必须结束本拍）；-1 = QSPI 错误。 */
 static int jpeg_emit(const uint8_t* src, uint32_t nbytes)
 {
     uint32_t i = 0u;
@@ -1158,8 +1214,15 @@ static int jpeg_emit(const uint8_t* src, uint32_t nbytes)
 
         if (s_j.blk_n >= IMG_BLK)
         {
-            if (jpeg_flush(IMG_BLK) != 0) { return -1; }
-            s_j.slice_flushed = 1u;
+            int r = jpeg_write_begin(IMG_BLK);
+            if (r < 0) { return -1; }
+            if (r == 1)
+            {
+                s_j.rem_n = nbytes - i;
+                if (s_j.rem_n > 0u) { memcpy(s_jrem, src + i, s_j.rem_n); }
+                return 1;
+            }
+            /* r==0：内容本来就一致，无需擦写，继续装余下字节 */
         }
     }
     return 0;
@@ -1218,9 +1281,10 @@ static int chroma_up2(const uint8_t* yuv, int base, int cy, int cx, int r, int x
  *   Y 的 4 块在 MCU 内按 raster 排：左上、右上、左下、右下。
  *   Cb/Cr 各一个 8×8 块，覆盖整个 MCU（4:2:0 是 16×16 ⇒ 每 2×2 取一个）。
  *   ⇒ 取像素要先定位它落在哪个 MCU，再在 MCU 内定位块。 */
-/* 可恢复的"一块 YUV → 若干行 RGB565"：每拍从 s_j.yrow 继续，处理到本块结束或
- * 本拍已做过一次 QSPI 写（s_j.slice_flushed=1）为止。返回 0 正常，-1 失败
- * （QSPI 返回码记在 s_j.qspi_err）。几何与色度上采样逻辑同原 jpeg_block_to_rgb。 */
+/* 可恢复的"一块 YUV → 若干行 RGB565"：每拍从 s_j.yrow 继续，处理到本块结束、
+ * 行结束，或本拍已触发一次扇区擦除（返回 1，待下一拍页编程）为止。
+ * 返回：0 = 正常推进；1 = 已擦除待页编程（下一拍先 prog）；-1 = 失败
+ * （QSPI 返回码记在 s_j.qspi_err）。几何与色度上采样逻辑不变。 */
 static int jpeg_block_rows_slice(const uint8_t* yuv)
 {
     uint32_t w     = s_j.w;
@@ -1302,10 +1366,13 @@ static int jpeg_block_rows_slice(const uint8_t* yuv)
             line[2u * x + 1u] = (uint8_t)((v >> 8) & 0xFFu);
         }
 
-        if (jpeg_emit(line, w * 2u) != 0) { return -1; }
-        s_j.yrow++;
-        s_j.row++;
-        if (s_j.slice_flushed != 0u) { break; }
+        {
+            int er = jpeg_emit(line, w * 2u);
+            if (er < 0) { return -1; }
+            s_j.yrow++;
+            s_j.row++;
+            if (er > 0) { return 1; }   /* 本拍已擦除，页编程留到下一拍 */
+        }
     }
     return 0;
 }
@@ -1627,6 +1694,27 @@ static uint32_t jpeg_step(void)
         return jpeg_fail(RC_JPEG_DEC);
     }
 
+    /* ---- 0b) P1-C 分段写第二拍：扇区已擦除，这一拍只做 16 页编程（~8 ms）----
+     * 与 BMP 同理：不在同一拍里叠加擦除（~48 ms），避免单拍出现"擦+写"峰值。 */
+    if (s_j.wr_stage != 0u)
+    {
+        int q = qspi_write_prog();
+        if (q != QSPI_OK)
+        {
+            return jpeg_fail(RC_QSPI);
+        }
+        s_j.wr_stage = 0u;
+        s_j.written += s_j.wr_len;
+        s_j.blk_n    = 0u;
+        if (s_j.rem_n != 0u)
+        {
+            memcpy(s_blk, s_jrem, s_j.rem_n);
+            s_j.blk_n = s_j.rem_n;
+            s_j.rem_n = 0u;
+        }
+        return IMG_RUNNING;
+    }
+
     /* ---- 1) 输入被暂停：在主循环上下文补下一块（FatFs 只在主循环用）---- */
     if (s_j.paused_in != 0u)
     {
@@ -1652,16 +1740,14 @@ static uint32_t jpeg_step(void)
         return IMG_RUNNING;
     }
 
-    /* ---- 2) 输出块就绪：分片转码（每拍最多一次 QSPI 写）---- */
+    /* ---- 2) 输出块就绪：分片转码（每拍最多一次擦除，页编程在下一拍）---- */
     if (s_j.paused_out != 0u)
     {
         uint32_t rows = s_j.blk_h;
+        int sr = jpeg_block_rows_slice(s_jyuv);
 
-        s_j.slice_flushed = 0u;
-        if (jpeg_block_rows_slice(s_jyuv) != 0)
-        {
-            return jpeg_fail(RC_QSPI);
-        }
+        if (sr < 0) { return jpeg_fail(RC_QSPI); }
+        if (sr > 0) { return IMG_RUNNING; }   /* 已擦除待页编程（wr_stage=1） */
         if ((s_j.row >= s_j.h) || (s_j.yrow >= rows))
         {
             s_j.yrow = 0u;
@@ -1712,13 +1798,14 @@ static uint32_t jpeg_step(void)
         }
     }
 
-    /* ---- 5) 写出 s_blk 里剩下不足 4 KB 的尾巴 ---- */
+    /* ---- 5) 写出 s_blk 里剩下不足 4 KB 的尾巴（同样拆两拍：本拍擦除，下拍页编程）---- */
     if (s_j.blk_n != 0u)
     {
         uint32_t n = s_j.blk_n;
-        if (jpeg_flush(n) != 0) { return jpeg_fail(RC_QSPI); }
+        int r = jpeg_write_begin(n);
+        if (r < 0) { return jpeg_fail(RC_QSPI); }
         (void)qspi_enter_mmap();
-        return IMG_RUNNING;
+        return IMG_RUNNING;   /* r==1 时 wr_stage=1，下一拍页编程；r==0 即内容相同已完成 */
     }
 
     /* ---- 6) 校验 + 写索引 + 去重 ---- */
@@ -1746,6 +1833,15 @@ static uint32_t jpeg_finalize(void)
         return RC_JPEG_SHORT;
     }
 
+    /* P1-C：先去重再写索引（理由同 bmp_finish：避免"写索引+删索引"两次擦除同拍 ≈98 ms） */
+    if (find_duplicate_of(s_j.slot, s_j.slot_off, s_j.out_len, s_j.w, s_j.h) != 0)
+    {
+        g_img_dup_skip++;
+        g_img_used = used_bytes();
+        g_img_slot = s_j.slot;
+        return RC_DUP;
+    }
+
     img_entry_encode(e, s_j.slot_off, s_j.out_len, s_j.w, s_j.h);
 
     (void)qspi_exit_mmap();
@@ -1755,15 +1851,6 @@ static uint32_t jpeg_finalize(void)
     if (q != QSPI_OK) { (void)qspi_enter_mmap(); return RC_QSPI; }
 
     (void)qspi_enter_mmap();
-
-    if (find_duplicate_of(s_j.slot, s_j.slot_off, s_j.out_len, s_j.w, s_j.h) != 0)
-    {
-        (void)img_store_delete(s_j.slot);
-        g_img_dup_skip++;
-        g_img_used = used_bytes();
-        g_img_slot = s_j.slot;
-        return RC_DUP;
-    }
     g_img_used = used_bytes();
     return 0u;
 }
@@ -1903,6 +1990,7 @@ static void img_note_slice_cyc(uint32_t cyc)
 
 static void img_finish(uint32_t rc)
 {
+    qspi_write_cancel();          /* 任何早退/超时都清掉未完成的第二拍 */
     g_img_rc  = rc;
     g_img_cyc = DWT->CYCCNT - s_is.start_cyc;
     g_img_last_slices = s_is.slices;

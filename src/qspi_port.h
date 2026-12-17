@@ -61,6 +61,26 @@ int qspi_read (uint8_t *buf, uint32_t addr, uint32_t len);
 int qspi_write(const uint8_t *buf, uint32_t addr, uint32_t len);
 int qspi_erase_sector(uint32_t sector);        /* 参数是**扇区号**，不是字节地址 */
 
+/* ---- 分段写（P1-C，2026-12-18）：把 4 KB 扇区写拆成"读-比对-擦除"与"页编程"两拍 ----
+ * 背景：qspi_write 一次最多 56 ms（读 4 KB≈0 + 扇区擦除 46~48 ms + 16 页编程 7~8 ms），
+ * 历史最坏拍到 98 ms，超过音频 DMA 环余量 ≈84 ms。拆开后每拍只承担其中一段，
+ * 擦除抖动（~48 ms 典型）与页编程（~8 ms）不再串在同一拍里。
+ * 约束：单次写入必须落在**同一个 4 KB 扇区**内（len ∈ [1,4096] 且不跨扇区），
+ *       img_store 的 BMP/JPEG 块写正好都是这个粒度。
+ * 用法：
+ *   q = qspi_write_begin(buf, addr, len);
+ *     q < 0  : 错误码
+ *     q == 0 : 扇区内容本来就与 buf 一致，无需写（整次操作已完成）
+ *     q == 1 : 已擦除并在内部锁存整扇区数据 ⇒ 稍后（下一拍）必须调 qspi_write_prog()
+ *   q = qspi_write_prog();  0 = 写完成；<0 = 错误码。
+ * 注意：begin/prog 会退出 memory-mapped 模式且**不自动恢复**；调用方在返回主循环前
+ *       必须自己 qspi_enter_mmap()（img_store_poll 末尾兜底）。prog 可在不同主循环
+ *       拍里调用，期间映射已恢复（渲染照常）。 */
+int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len);
+int qspi_write_prog(void);
+/* 丢弃挂起的第二拍（导入超时/出错收尾时调用，避免下次 qspi_write_begin 报 STATE）。 */
+void qspi_write_cancel(void);
+
 /* ---- memory-mapped（XIP）进出 ----
  * 进出成对使用：映射模式下**不能**发 indirect 命令（含擦写），必须先 exit。 */
 int qspi_enter_mmap(void);

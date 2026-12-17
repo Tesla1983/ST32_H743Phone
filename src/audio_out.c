@@ -1334,9 +1334,9 @@ static void pump_frames(uint32_t frames)
     g_ao_pump++;
 }
 
-/* 补半个环（2048 帧 = 4096 半字）/ 补 1/4 个环（1024 帧 = 2048 半字）。 */
+/* 补半个环（2048 帧 = 4096 半字）。1/4 环（1024 帧）的快捷入口随 P1-C 的
+ * 可变帧数补数（pump_frames(frames)）一起退役，避免留下未用告警。 */
 static void pump_half(void)    { pump_frames(RING_HALF_FRAMES); }
-static void pump_quarter(void) { pump_frames(RING_QUARTER_FRAMES); }
 
 
 /* ====================== 内置正弦自检（不碰 TF 卡）=======================
@@ -2063,30 +2063,46 @@ void audio_out_tick(void)
      *   即主循环被堵 ~63 ms 也不破音（旧设计余量 = 0）。 */
     {
         uint32_t used  = s_wr - s_rd;
-        uint32_t space = RING_HALFWORDS - used;
 
         /* 补丁12：记录播放期环占用的**最小值** —— 它就是"抗主循环卡顿的垫子"。 */
         if (used < g_ao_ring_used_min)
         {
             g_ao_ring_used_min = used;
         }
-        /* 空间够补半环就补半环；只剩 1/4 环的空间就补 1/4 —— 绝不因"没地方放"而放弃补数
-         * （放弃补数 = 环就地见底 = 下一拍就可能填硬 0）。 */
-        if (space >= (RING_HALF_FRAMES * 2u))
+        /* P1-C（2026-12-18）：每拍最多补两块，并且**把第一块补完后的残余空间也补齐**。
+         * 【为什么必须改】原来每拍只补"一块"（半环=4096 半字 ≈42 ms，或 1/4 环=2048 半字）。
+         *   擦写切片让单拍主循环可达 ~50~60 ms（擦除 48 ms + 渲染/补数），消耗 > 42 ms/拍；
+         *   只补一块时每拍净亏一点，只要平均拍长连续超过 42 ms（导入切片期间就是这样），
+         *   环会单调下降到见底 ⇒ DMA 半缓冲填静音（g_ao_under_dma 增长，能听到"顿"）。
+         *   导入分片后每块拆成"擦除拍+编程拍"，但擦除拍仍 ~50 ms 且夹渲染/WAV，均值贴着 42 ms
+         *   边界 ⇒ 偶发欠载（实测并发压测 3~6 次、ring_min 掉到 0）。
+         * 【新判据】第一块仍按原阈值（空间 ≥ 半环才补，保持正常播放时"攒够再读卡"的低频节奏）；
+         *   第一块之后若环仍未接近满（残余空间 ≥128 半字），再用小补数把残余补上（最多再补半环）。
+         *   相当于把每拍补数上限从 42 ms 提到 84 ms，且正常 16 ms 节拍下行为/读卡频率不变。
+         *   只看空间、不看时间，所以不会引入额外的定时器依赖。 */
+        for (uint32_t k = 0u; k < 2u; k++)
         {
-            pump_half();
+            uint32_t space = RING_HALFWORDS - (s_wr - s_rd);
+            uint32_t frames;
+
+            if (k == 0u)
+            {
+                if (space < (RING_HALF_FRAMES * 2u)) { break; }
+            }
+            else
+            {
+                if (space < 128u) { break; }    /* 残余 <64 帧（~1.3 ms）不再麻烦卡 */
+            }
+
+            frames = space / 2u;                /* 半字 → 帧（立体声 1 帧 = 2 半字） */
+            if (frames > RING_HALF_FRAMES) { frames = RING_HALF_FRAMES; }
+            if (frames == 0u) { break; }
+            pump_frames(frames);
             if (g_ao_t_pump1_ms == 0u)
             {
                 g_ao_t_pump1_ms = HAL_GetTick() - g_ao_t_cstart_ms;
             }
-        }
-        else if (space >= (RING_QUARTER_FRAMES * 2u))
-        {
-            pump_quarter();
-            if (g_ao_t_pump1_ms == 0u)
-            {
-                g_ao_t_pump1_ms = HAL_GetTick() - g_ao_t_cstart_ms;
-            }
+            if ((s_wr - s_rd) >= RING_HALFWORDS) { break; }
         }
     }
 
