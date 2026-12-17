@@ -381,3 +381,13 @@ if (!img->use_key) {
 - 哈希闸门 2/2 PASS；CI 两个 job success。
 
 ⚠ 旧板若仍按 PB9/PB8 接串口线，新固件的 UART 回退通道不通（SPI1 主链路 PA5/PA7/PB4/PC5/PC0 不变，不受影响）；新板按 README 表改接 PE1/PE0。
+
+---
+
+## 十六、ESP32 按公网 IP 自动选天气城市（2026-12-17，ESP32 侧先行）
+
+- **边界**：`192.168.1.5` 是内网 IP，不能反推位置；查的是访问互联网时的公网出口 IP，只到城市级，NAT/VPN 可能定位到其他城市。
+- **ESP32 侧**（仓库 `E:/workbuddy/esp32-com8`，本地未提交）：`uplink_task` 在 WiFi 连上后调用一次 `geoip_resolve_once()`，HTTP GET `ip-api.com`（`lang=zh-CN`）取 `city`，用 **42 城**静态映射表换成 sojson 城市码；失败/未收录一律回退 `CONFIG_UPLINK_CITY_CODE`。单任务、复用 `s_resp[]`、每次 `cleanup()`，超时 5 s。
+- **协议兼容**：`$WD` 末尾追加可选第 7 字段 `<city>`（UTF-8，如 `柳州市`），记入 `docs/ESP32_LINK_PROTOCOL.md` §2.1.1（v1.1）。旧 STM32 只取前 6 字段，已验证 `g_net_bad_pkts=0`，无需同步升级。
+- **实测**：本机公网出口被识别为「柳州」→ 城市码 `101300301`，ESP32 日志 `天气: 柳州市 温度 5.0 C ... 小雨`，STM32 `g_net_temp_x10=50`、`g_net_code=3`、第一页显示「小雨 / 5℃」（截图 `build/geoip_home.png`）。
+- **待办（下一轮）**：STM32 读取 `$WD` 第 7 字段，给第一页天气加城市前缀（如「柳州 小雨 / 5℃」）。
