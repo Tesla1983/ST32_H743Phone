@@ -172,6 +172,10 @@ extern volatile int      g_net_aqi;
 extern volatile int      g_net_code;       /* 天气码，-1 = 没收到过 */
 extern volatile uint8_t  g_net_wx_text[24];/* $WD 的 UTF-8 天气文本（"晴"） */
 extern volatile uint8_t  g_net_city[24];    /* $WD v1.1 追加的 UTF-8 城市名；空 = 旧帧/未给 */
+extern volatile int      g_net_high_x10;   /* $WD v1.2 今日最高温×10；-999 = 无 */
+extern volatile int      g_net_low_x10;    /* $WD v1.2 今日最低温×10；-999 = 无 */
+extern volatile int      g_net_wd_hh;      /* 收到 $WD 时的本地时/分（卡片"更新"用） */
+extern volatile int      g_net_wd_mm;
 
 extern volatile int      g_net_wf_up;      /* $WF：1=已连上 */
 extern volatile int      g_net_wf_rssi;
@@ -340,6 +344,21 @@ void BoardNet_ClockMM(char* out, int n);      /* "MM"   ┘ 让冒号闪烁不�
 int  BoardNet_ColonBlink(void);               /* 1 = 冒号该亮（秒为偶数时亮，1 s 周期） */
 void BoardNet_DateText(char* out, int n);     /* "10月8日 星期四" */
 void BoardNet_WeatherText(char* out, int n);  /* "<city> 晴 / 20℃"；无 city 时不加前缀 */
+/* ---- 桌面天气卡片的一次性结构化快照（$WD v1.2）----
+ * UI 只把字段贴到 label，不让 phone_shell 认识 g_net_* 这些板级全局。
+ * 格式化（℃/--/高低温组合）全在这一层，与 BoardNet_WeatherText 同一纪律。 */
+typedef struct {
+    char city[16];        /* UTF-8 城市名；空串 = 无 */
+    char cond[12];        /* 天气文本 "小雨" / "等待天气" */
+    char temp[10];        /* "5°" / "--" */
+    char highlow[24];     /* "高 9°  低 6°"；无数据为空串 */
+    char aux[56];         /* "湿度 100%  PM2.5 31  AQI 111" */
+    char aux_narrow[32];  /* 窄屏版："湿度 100%  AQI 111" */
+    char updated[14];     /* "更新 21:52"；无数据为空串 */
+    int  has_data;        /* 1 = 收到过有效 $WD */
+} BoardNetHomeWeather;
+
+void BoardNet_HomeWeather(BoardNetHomeWeather* out);
 int  BoardNet_WeatherCode(void);              /* 天气码；-1 = 没收到，图标按它选 */
 
 /* ---- 逐城天气（给天气 app 用，2026-10-10）----

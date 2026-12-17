@@ -59,7 +59,6 @@ static const PhoneLangEntry s_dict[] =
 
     /* ---- 桌面小组件（日期 / 欢迎语 / 天气 / 音乐卡片）---- */
     { "9月29日  星期二",        "Sep 29  Tue" },
-    { "给生活留一点空白",       "Leave a little room" },
     { "多云 / 22 C",            "Cloudy / 22 C" },
     /* 上行链路未同步时 board 层给这两个占位串（真实数据查不到表 ⇒ 原样显示） */
     { "未同步",                 "Not synced" },

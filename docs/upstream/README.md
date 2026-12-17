@@ -391,3 +391,15 @@ if (!img->use_key) {
 - **协议兼容**：`$WD` 末尾追加可选第 7 字段 `<city>`（UTF-8，如 `柳州市`），记入 `docs/ESP32_LINK_PROTOCOL.md` §2.1.1（v1.1）。旧 STM32 只取前 6 字段，已验证 `g_net_bad_pkts=0`，无需同步升级。
 - **实测**：本机公网出口被识别为「柳州」→ 城市码 `101300301`，ESP32 日志 `天气: 柳州市 温度 5.0 C ... 小雨`，STM32 `g_net_temp_x10=50`、`g_net_code=3`、第一页显示「柳州市 小雨 / 5℃」（截图 `build/city_weather_home.png`）。
 - **STM32 侧已补齐（2026-12-17 晚）**：`src/uart_link.c` 解析 `$WD` 第 7 个负载字段到 `g_net_city[24]`（UTF-8 整段拷贝，缺省/'-'/'?' 视为无城市），`BoardNet_WeatherText()` 在天气/温度前加城市名；`net_weather()` 与桌面刷新逻辑不变，翻译层对未知城市名原样输出。宿主自检 0 失败、13/13 raw565 两遍一致；板级 `g_net_bad_pkts=0`，`g_net_city` 读回“柳州市”。固件 bin `d03eeb64…` / elf `0ee779fb…`，text `1,693,388`（+160 B）、bss +24 B，哈希闸门 2/2 PASS。
+
+---
+
+## 十七、桌面天气卡片重绘 v2（2026-12-17）
+
+- **设计已审核**：卡片由 276×79 增至 **276×104**（起点 x=22,y=123 不变，底部 y=227 距第一页图标 y=238 留 11px）。指定旧文案已彻底删除（含翻译表条目），无替代句。
+- **信息层级**：第一行地点 + 更新时间；主区当前温度（title 字体）+ 天气状态 + 天气图标；下一行高低温；底栏湿度 / PM2.5 / AQI。整卡可点击打开天气 App。
+- **数据链路**：`$WD` 升 v1.2 追加 `<high>,<low>`（今日高低温×10，-999=无）；ESP32 `time_weather.c` 从 sojson `forecast[0].high/low`（「高温 9℃」）解析，STM32 存 `g_net_high_x10/low_x10` 并记录收到时刻 `g_net_wd_hh/mm` 供「更新 HH:MM」。
+- **新增接口**：`BoardNet_HomeWeather(BoardNetHomeWeather*)` 一次性给卡片六段字符串（格式化在 src/uart_link.c，UI 只贴 label）；宿主桩同步实现空数据态。
+- **踩坑**：卡片点击最初在 Clicked 用坐标判断，桌面第 2/3 页图标从 y=28 起排，点击坐标会落进同一屏幕区域 ⇒ 天气 App 被误开、自检 13 条失败。改为 Pressed 阶段锁定意图 + 限定 `home_index==0` + 拖动撤销，自检恢复 0 失败。
+- **实测**：板级 `g_net_high_x10=90`（9.0℃）、`g_net_low_x10=60`（6.0℃）、`g_net_wd_hh/mm=22:23`、`g_net_bad_pkts=0`；截图 `build/weather_card_final.png`；整卡点击 `current_app=5`（WEATHER）通过；宿主闸门 0 失败 / 13/13 两遍一致。
+- **固件**：text 1,693,388 → 1,693,924（+536 B）、data 4,504、bss 773,724；新参考哈希见 `ci/firmware_reference.sha256`。

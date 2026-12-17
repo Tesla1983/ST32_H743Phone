@@ -31,6 +31,21 @@ int  BoardNet_ColonBlink(void);
 void BoardNet_DateText(char* out, int n);
 void BoardNet_WeatherText(char* out, int n);
 int  BoardNet_WeatherCode(void);
+/* ---- 桌面天气卡片的一次性结构化快照（$WD v1.2）----
+ * UI 只把字段贴到 label，不让 phone_shell 认识 g_net_* 这些板级全局。
+ * 格式化（℃/--/高低温组合）全在这一层，与 BoardNet_WeatherText 同一纪律。 */
+typedef struct {
+    char city[16];        /* UTF-8 城市名；空串 = 无 */
+    char cond[12];        /* 天气文本 "小雨" / "等待天气" */
+    char temp[10];        /* "5°" / "--" */
+    char highlow[24];     /* "高 9°  低 6°"；无数据为空串 */
+    char aux[56];         /* "湿度 100%  PM2.5 31  AQI 111" */
+    char aux_narrow[32];  /* 窄屏版："湿度 100%  AQI 111" */
+    char updated[14];     /* "更新 21:52"；无数据为空串 */
+    int  has_data;        /* 1 = 收到过有效 $WD */
+} BoardNetHomeWeather;
+
+void BoardNet_HomeWeather(BoardNetHomeWeather* out);
 
 int  BoardNet_CityCount(void);
 const char* BoardNet_CityName(int i);

@@ -59,7 +59,9 @@ static GYOBJ home_page, app_page, recent_page, boot_page, power_page;
 static GYOBJ app_views[APP_COUNT], app_splash, app_title;
 static GYOBJ boot_logo, boot_bar, power_bar, power_title, restart_button;
 static GYOBJ recent_cards[APP_COUNT], home_buttons[APP_COUNT];
-static GYOBJ recent_empty, recent_count, home_count;
+static GYOBJ recent_empty, recent_count;
+static GYOBJ home_wx_city, home_wx_updated, home_wx_temp;
+static GYOBJ home_wx_cond, home_wx_highlow, home_wx_aux;
 static int scene = BOOT, current_app = -1, busy = 0, clearing = 0, splash_elapsed = 0;
 /* 出厂默认 50（用户 2026-10-04 决策：全亮刺眼）。
  * ⚠ 这个初值只在"没读到有效配置"时起作用；正常上电路径由 main.c 在
@@ -72,7 +74,7 @@ static GYOBJ navigation, power_dialog, app_demo_dialog, dock_buttons[APP_COUNT];
 static GYOBJ mini_music_button, home_music_status;
 /* 语言切换时需要重设的常驻文案句柄（Label/Button 的文字是**创建时拷进对象**的副本，
  * 不重设就一直是旧语言 —— 见 PhoneHost_RefreshLanguage）。 */
-static GYOBJ home_date, home_widget_title, home_music_title;   /* 桌面小组件 */
+static GYOBJ home_date, home_music_title;                      /* 桌面小组件 */
 static GYOBJ recent_title, recent_clear_button;                /* 最近任务页 */
 
 /* ---- ESP32 上行链路（NTP 时间 + 天气）在界面上的落点 ----
@@ -98,6 +100,7 @@ static GYpx* capture_scratch; /* 降采样抓屏的整帧暂存（板级 _frame_
 static int recent_scroll = 0, recent_total = 0, recent_ids[APP_COUNT];
 static GYOBJ recent_viewport, home_strip, home_dots, home_dock;
 static int home_index = 0, home_start_x, home_start_y, home_origin, home_dragged, home_pressed_app = -1;
+static int home_pressed_weather = 0;   /* 天气卡片整卡点击（仅第一页） */
 static int drag_scroll, drag_axis;
 static int drag_x, drag_y, drag_dx, drag_dy, dragging, dismiss_id = -1;
 static GYcoord drag_origins[APP_COUNT];
@@ -342,6 +345,24 @@ static const char* net_weather(void)
 	return T(s_net_wx);
 }
 
+/* 天气卡片六段信息一次同步。创建 / 周期刷新 / 切语言共用同一处，
+ * 避免任何一个路径把某一段留在旧内容上（2026-10-09 日期 bug 的教训）。 */
+static void home_weather_sync(void)
+{
+    BoardNetHomeWeather hw;
+    BoardNet_HomeWeather(&hw);
+    PhoneUI_text_if_changed(home_wx_city,    hw.city);
+    PhoneUI_text_if_changed(home_wx_updated, hw.updated);
+    PhoneUI_text_if_changed(home_wx_temp,    hw.temp);
+    PhoneUI_text_if_changed(home_wx_cond,    hw.cond);
+    PhoneUI_text_if_changed(home_wx_highlow, hw.highlow);
+#if W < 280
+    PhoneUI_text_if_changed(home_wx_aux, hw.aux_narrow);
+#else
+    PhoneUI_text_if_changed(home_wx_aux, hw.aux);
+#endif
+}
+
 /* 每 250 ms 把上行链路的数据刷进界面。
  *
  * 为什么 250 ms（原为 500）：大时间的冒号按**秒的奇偶**闪（1 s 一个周期），
@@ -384,7 +405,7 @@ static void net_refresh(uint32 dt_ms)
 	PhoneUI_text_if_changed(home_clock_c, BoardNet_ColonBlink() ? ":" : "");
 
 	PhoneUI_text_if_changed(home_date, net_date());
-	PhoneUI_text_if_changed(home_count, net_weather());
+	home_weather_sync();
 
 	/* WiFi 图标：draw_cb 不会自己察觉数据变了，必须显式置脏。
 	 * ⚠ 判据是"draw_cb 上次**实际画出来**的值"（s_wifi_drawn_*），
@@ -1644,6 +1665,14 @@ static void home_event(GYOBJ obj, GYEvent event)
 		home_origin = home_strip->area.x;
 		home_dragged = 0;
 		home_pressed_app = -1;
+		home_pressed_weather = 0;
+		/* 天气卡片只在第一页；Pressed 时锁定意图，避免翻页后图标坐标碰巧落进
+		 * 同一块屏幕区域而被误判成卡片点击（第 2/3 页图标从 y=28 起排）。 */
+		if (home_index == 0 && ctx->point_x >= 22 && ctx->point_x < 298 &&
+			ctx->point_y >= 123 && ctx->point_y < 227)
+		{
+			home_pressed_weather = 1;
+		}
 		for (int i = 0; i < APP_COUNT; ++i)
 		{
 			if (PhoneDesktop_Index(i) < 0) continue;
@@ -1677,6 +1706,7 @@ static void home_event(GYOBJ obj, GYEvent event)
 				home_buttons[home_pressed_app]->state &= (uint8)~GY_STATE_Pressed;
 				YMGUI_Obj_Invalidate(home_buttons[home_pressed_app]);
 			}
+			home_pressed_weather = 0;   /* 拖动翻页，撤销卡片点击意图 */
 		}
 	}
 	else if (event == GY_EVENT_Released || event == GY_EVENT_ReleasedOff)
@@ -1701,9 +1731,17 @@ static void home_event(GYOBJ obj, GYEvent event)
 			home_dragged = 1;
 		home_select(target, 1);
 	}
-	else if (event == GY_EVENT_Clicked && !home_dragged && home_pressed_app >= 0)
+	else if (event == GY_EVENT_Clicked && !home_dragged)
 	{
-		open_app(home_pressed_app);
+		/* 天气卡片整卡可点开天气 App（Pressed 阶段已锁定、且仅第一页）。 */
+		if (home_pressed_weather)
+		{
+			open_app(WEATHER);
+		}
+		else if (home_pressed_app >= 0)
+		{
+			open_app(home_pressed_app);
+		}
 	}
 	else if (event == GY_EVENT_Wheel)
 	{
@@ -1757,12 +1795,21 @@ static void build_home(void)
 	home_clock_c = PhoneUI_left_label(pages[0], 90, 9, 22, ":", WHITE, 1);
 	home_clock_m = PhoneUI_left_label(pages[0], 110, 9, 70, net_mm(), WHITE, 1);
 	home_date = PhoneUI_left_label(pages[0], 25, 75, 272, net_date(), RGB(232, 230, 243), 0);
-	GYOBJ widget = PhoneUI_panel(pages[0], 22, 123, 276, 79, RGB(68, 71, 110));
+	/* 桌面天气卡片（2026-12-17 新版）：276×104，信息层级
+	 *   地点 + 更新时间 / 当前温度 + 天气状态 + 高低温 + 天气图标 / 辅助指标。
+	 *   原顶部的占位文案已移除，不再放任何替代句。
+	 *   底部 y=227，距第一页图标 y=238 仍有 11px，不遮挡桌面。 */
+	GYOBJ widget = PhoneUI_panel(pages[0], 22, 123, 276, 104, RGB(68, 71, 110));
 	widget->draw_cb = PhoneUI_glass_draw;
-	home_widget_title = PhoneUI_left_label(widget, 16, 11, 170, T("给生活留一点空白"), WHITE, 0);
-	home_count = PhoneUI_left_label(widget, 16, 40, 178, net_weather(), RGB(224, 224, 240), 2);
-	GYOBJ weather = YMGUI_Creat_Obj_Creat(widget, 210, 12, 52, 52);
+	home_wx_city    = PhoneUI_left_label(widget, 10,  3, 148, "", WHITE, 2);
+	home_wx_updated = PhoneUI_left_label(widget, 158, 6, 108, "", RGB(190, 192, 214), 2);
+	home_wx_temp    = PhoneUI_left_label(widget, 10, 25,  92, "--", WHITE, 3);
+	home_wx_cond    = PhoneUI_left_label(widget, 100, 28, 96, "", RGB(224, 224, 240), 2);
+	home_wx_highlow = PhoneUI_left_label(widget, 100, 50, 96, "", RGB(190, 192, 214), 2);
+	home_wx_aux     = PhoneUI_left_label(widget, 10, 80, 256, "", RGB(190, 192, 214), 2);
+	GYOBJ weather = YMGUI_Creat_Obj_Creat(widget, 214, 26, 52, 52);
 	weather->draw_cb = PhoneUI_weather_draw;
+	home_weather_sync();
 
 	PhoneDesktop_Init(ctx, home_strip, home_buttons, &home_index, home_select, desktop_removed);
 	for (int i = 0; i < APP_COUNT; ++i) dock_buttons[i] = home_buttons[i];
@@ -2260,9 +2307,8 @@ void PhoneHost_RefreshLanguage(void)
 	 *   写死会把真值覆盖掉（且周期刷新当时用的是自带缓存，覆盖后再也纠正不回来，
 	 *   2026-10-09 实测即为此 bug：日期永久显示 "9月29日 星期二"）。
 	 *   这里改成取 net_date()/net_weather()：切语言照样生效，内容仍是真的。 */
-	if (home_date != NULL)         { PhoneUI_text_set(home_date, net_date()); }
-	if (home_widget_title != NULL) { PhoneUI_text_set(home_widget_title, T("给生活留一点空白")); }
-	if (home_count != NULL)        { PhoneUI_text_set(home_count, net_weather()); }
+	if (home_date != NULL) { PhoneUI_text_set(home_date, net_date()); }
+	home_weather_sync();       /* 卡片六段：数据层是真值，切语言不能写死覆盖 */
 	/* 桌面音乐卡片标题：曲目名是实时数据（当前正在播放的文件），
 	 * 别像其他固定文案那样写死占位 —— 否则切语言会把真值覆盖掉
 	 * （与上面日期/天气同一个坑）。 */

@@ -8,6 +8,9 @@
  *   中断只做"读 RDR 塞环形缓冲"这一件事（几十个周期），解析全部放在主循环。
  * =========================================================================== */
 
+#include <stdio.h>
+#include <string.h>
+
 #include "uart_link.h"
 #include "spi_link.h"           /* SPI 激活时命令改走 SPI 命令环（uart_link_cmd 用） */
 
@@ -97,6 +100,9 @@ volatile int      g_net_aqi  = -1;
 volatile int      g_net_code = -1;
 volatile uint8_t  g_net_wx_text[24];
 volatile uint8_t  g_net_city[24];    /* $WD v1.1 第 7 个负载字段：UTF-8 城市名（可为空） */
+volatile int      g_net_high_x10 = -999;  /* $WD v1.2 第 8 个负载字段 */
+volatile int      g_net_low_x10  = -999;  /* $WD v1.2 第 9 个负载字段 */
+volatile int      g_net_wd_hh = -1, g_net_wd_mm = -1;
 
 volatile int      g_net_wf_up;
 volatile int      g_net_wf_rssi;
@@ -594,6 +600,17 @@ static int parse_frame(const uint8_t* line, uint32_t len)
         }
         g_net_city[i] = 0;
         if (g_net_city[0] == '-' || g_net_city[0] == '?') g_net_city[0] = 0;
+
+        /* v1.2：第 8/9 个负载字段 = 今日最高/最低温×10，-999 表示对端没给。
+         * 旧帧（v1.0/v1.1）没有这两段，保持 -999 让卡片显示"--"。 */
+        g_net_high_x10 = (nf >= 9) ? to_int(f[8]) : -999;
+        g_net_low_x10  = (nf >= 10) ? to_int(f[9]) : -999;
+        if (g_net_high_x10 < -900) g_net_high_x10 = -999;
+        if (g_net_low_x10  < -900) g_net_low_x10  = -999;
+
+        /* "更新 HH:MM" 取收到本帧时的本地时间（NTP 已校时），不新增协议字段。 */
+        g_net_wd_hh = g_net_hh;
+        g_net_wd_mm = g_net_mm;
         g_net_wd_pkts++;
         return 0;
     }
@@ -1625,6 +1642,68 @@ void BoardNet_WeatherText(char* out, int n)
 }
 
 /* 天气数字码（-1 = 没收到）。UI 拿它选图标，不要比对中文文本。 */
+/* 桌面天气卡片的一次性快照：所有字符串在这里格式化好，UI 层只管贴。 */
+static void homewx_copy(char* dst, size_t cap, const char* src)
+{
+    size_t i = 0;
+    while (src[i] != 0 && i + 1u < cap) { dst[i] = src[i]; ++i; }
+    dst[i] = 0;
+}
+
+void BoardNet_HomeWeather(BoardNetHomeWeather* out)
+{
+    if (out == NULL) { return; }
+    memset(out, 0, sizeof(*out));
+
+    int has = BoardNet_HasWeather();
+    out->has_data = has;
+    uint32_t k = 0;
+
+    /* 城市（UTF-8 整段拷，不能逐字符赋中文） */
+    const char* c = (const char*)g_net_city;
+    while (c[k] != 0 && k + 1u < sizeof(out->city)) { out->city[k] = c[k]; ++k; }
+    out->city[k] = 0;
+
+    if (!has)
+    {
+        homewx_copy(out->cond, sizeof(out->cond), "等待天气");
+        homewx_copy(out->temp, sizeof(out->temp), "--");
+        return;
+    }
+
+    /* 天气文本 */
+    k = 0;
+    const char* t = (const char*)g_net_wx_text;
+    while (t[k] != 0 && k + 1u < sizeof(out->cond)) { out->cond[k] = t[k]; ++k; }
+    out->cond[k] = 0;
+
+    (void)snprintf(out->temp, sizeof(out->temp), "%d°", g_net_temp_x10 / 10);
+
+    /* 高低温：只用数值，不依赖颜色/图标区分 */
+    if (g_net_high_x10 != -999 && g_net_low_x10 != -999)
+        (void)snprintf(out->highlow, sizeof(out->highlow), "高 %d°  低 %d°",
+                       g_net_high_x10 / 10, g_net_low_x10 / 10);
+    else if (g_net_high_x10 != -999)
+        (void)snprintf(out->highlow, sizeof(out->highlow), "高 %d°", g_net_high_x10 / 10);
+    else if (g_net_low_x10 != -999)
+        (void)snprintf(out->highlow, sizeof(out->highlow), "低 %d°", g_net_low_x10 / 10);
+
+    /* 辅助信息：缺项显示 --，不隐藏整行 */
+    char pm[12], qa[12];
+    (void)snprintf(pm, sizeof(pm), "%d", g_net_pm25 >= 0 ? g_net_pm25 : -1);
+    (void)snprintf(qa, sizeof(qa), "%d", g_net_aqi  >= 0 ? g_net_aqi  : -1);
+    if (g_net_pm25 < 0) (void)snprintf(pm, sizeof(pm), "--");
+    if (g_net_aqi  < 0) (void)snprintf(qa, sizeof(qa), "--");
+    (void)snprintf(out->aux, sizeof(out->aux), "湿度 %d%%  PM2.5 %s  AQI %s",
+                   g_net_rh >= 0 ? g_net_rh : 0, pm, qa);
+    (void)snprintf(out->aux_narrow, sizeof(out->aux_narrow), "湿度 %d%%  AQI %s",
+                   g_net_rh >= 0 ? g_net_rh : 0, qa);
+
+    if (g_net_wd_hh >= 0 && g_net_wd_mm >= 0)
+        (void)snprintf(out->updated, sizeof(out->updated), "更新 %02d:%02d",
+                       g_net_wd_hh, g_net_wd_mm);
+}
+
 int BoardNet_WeatherCode(void)
 {
     return g_net_code;
