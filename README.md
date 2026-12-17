@@ -43,6 +43,7 @@
 | PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | GPIO18 / GPIO23 / GPIO19 | 批量数据，STM32 主 / ESP32 从（SCK / MOSI / MISO） |
 | PC5 | GPIO（软件 CS） | GPIO4 | 片选 CS，软件控制 |
 | PC0 | GPIO（输入） | GPIO21（READY） | ESP32 就绪指示 |
+| GND | — | GND | 模块供电 3.3V，与 STM32 共地 |
 
 完整排针对照见 [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md)。
 

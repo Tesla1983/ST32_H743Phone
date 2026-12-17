@@ -43,6 +43,7 @@ Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`
 | PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | GPIO18 / GPIO23 / GPIO19 | Bulk data, STM32 master / ESP32 slave (SCK / MOSI / MISO) |
 | PC5 | GPIO (software CS) | GPIO4 | Chip select (CS), software-controlled |
 | PC0 | GPIO (input) | GPIO21 (READY) | ESP32 ready indicator |
+| GND | — | GND | module powered at 3.3V, common ground with STM32 |
 
 The full pin-header map is in [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md).
 
