@@ -222,7 +222,7 @@ static void selftest(void)
 	CHECK(YMGUI_Checkbox_GetChecked(((GYOBJ)PhoneApps_Inspect(TASKS, "task_boxes", 0))), "complete task");
 	step_time(300);
 	CHECK(YMGUI_Bar_GetValue(((GYOBJ)PhoneApps_Inspect(TASKS, "task_progress", 0))) == 33, "task progress animation");
-	click_at(160, 424);
+	click_object((GYOBJ)PhoneApps_Inspect(TASKS, "task_add_button", 0));
 	CHECK(((int)PhoneApps_Inspect(TASKS, "task_count", 0)) == 4, "add task");
 	step_time(300);
 	CHECK(((GYOBJ)PhoneApps_Inspect(TASKS, "task_boxes", 3))->parent->area.x == 18, "new task settles");
@@ -719,27 +719,29 @@ static void selftest(void)
 	CHECK(!((int)PhoneApps_Inspect(PHONE, "call_active", 0)), "local call simulation hangs up");
 	open_app(CONTACTS);
 	step_time(450);
-	click_at(60, 118);
+	click_object((GYOBJ)PhoneApps_Inspect(CONTACTS, "contact_search", 0));
 	step_time(220);
 	for (const unsigned char* p = (const unsigned char*)"小雨"; *p; ++p)
 		YMGUI_Inject_Key(*p, 1);
 	PhoneIME_Hide();
-	CHECK((((GYOBJ)PhoneApps_Inspect(CONTACTS, "contact_rows", 0))->state & GY_STATE_Hidden) && !(((GYOBJ)PhoneApps_Inspect(CONTACTS, "contact_rows", 2))->state & GY_STATE_Hidden), "Chinese contact search");
-	click_at(160, 257);
-	click_at(84, 407);
+	/* P1-D 过滤后列表紧凑排列：命中的「小雨」在第 0 行，其余行隐藏 */
+	CHECK(!(((GYOBJ)PhoneApps_Inspect(CONTACTS, "contact_rows", 0))->state & GY_STATE_Hidden) && (((GYOBJ)PhoneApps_Inspect(CONTACTS, "contact_rows", 1))->state & GY_STATE_Hidden), "Chinese contact search");
+	click_object((GYOBJ)PhoneApps_Inspect(CONTACTS, "contact_rows", 0));
+	click_object((GYOBJ)PhoneApps_Inspect(CONTACTS, "contact_btn_call", 0));
 	step_time(450);
 	CHECK(current_app == PHONE && !strcmp(YMGUI_TextInput_GetText(((GYOBJ)PhoneApps_Inspect(PHONE, "dial_input", 0))), "13800000003"), "contact links to dialer");
 	open_app(CONTACTS);
 	step_time(450);
-	click_at(230, 407);
+	click_object((GYOBJ)PhoneApps_Inspect(CONTACTS, "contact_btn_msg", 0));
 	step_time(450);
 	CHECK(current_app == MESSAGES && !strcmp(YMGUI_TextInput_GetText(((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_to", 0))), "13800000003"), "contact links to message composer");
 	YMGUI_EditView_SetText(((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_editor", 0)), "");
-	click_at(160, 407);
+	click_object((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_send_btn", 0));
 	CHECK(strstr(((PhoneText*)((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_status", 0))->user_data)->value, "请填写"), "empty message is rejected");
 	YMGUI_EditView_SetText(((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_editor", 0)), "这是一条演示消息。");
-	click_at(160, 407);
-	CHECK(strstr(((PhoneText*)((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_status", 0))->user_data)->value, "已模拟"), "message simulation reports no network send");
+	click_object((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_send_btn", 0));
+	CHECK(strstr(((PhoneText*)((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_status", 0))->user_data)->value, "已保存"), "message saved to local conversation");
+	CHECK(strstr(YMGUI_TextView_GetText(((GYOBJ)PhoneApps_Inspect(MESSAGES, "message_view", 0))), "这是一条演示消息") != NULL, "chat transcript shows saved message");
 	open_app(RECORDER);
 	step_time(450);
 	/* 录音键拆成并排两键后的左侧「开始/停止录音」按钮中心：(86,409)。

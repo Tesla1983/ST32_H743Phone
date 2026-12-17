@@ -147,6 +147,36 @@ int  BoardNote_Load(int i, char* out, int n);
 /* 写正文：i >= 0 覆盖第 i 条，i < 0 新建一个文件。返回写入后的索引；<0 = 失败 */
 int  BoardNote_Save(int i, const char* text);
 
+/* ---- 本机用户数据（P1-D，2026-12-18）：通讯录 / 待办 / 聊天记录 ----
+ * 落盘在 TF 卡 /YMGUI/DATA 下的 TXT 文件（说明见 src/user_store.h）。
+ * 与 BoardNote_* 同一分层：phone_shell 只拿数据，不认识 FatFs / 文件格式。
+ * 所有返回值 <0 表示失败（诊断量 g_db_rc 为最近错误）。 */
+
+/* 通讯录（最多 8 条，按插入顺序；卡上无文件时给 4 条默认联系人）。
+ * Get：0 成功，<0 下标越界；name/number 传 NULL 表示不要该字段。
+ * Save：i>=0 覆盖第 i 条，i<0 追加；成功返回写后下标（>=0），<0 失败。
+ *        （保存时会过滤 \t/\r/\n；姓名/号码为空返回 <0）
+ * Delete：删除第 i 条并把后续条目前移；0 成功，<0 失败。 */
+int  BoardContacts_Count(void);
+int  BoardContacts_Get(int i, char* name, int n, char* number, int m);
+int  BoardContacts_Save(int i, const char* name, const char* number);
+int  BoardContacts_Delete(int i);
+
+/* 待办（最多 5 条；卡上无文件时给 3 条默认待办）。
+ * Get：0 成功；done 写 0/1。SetDone：更新勾选并落盘，0 成功/<0 失败。
+ * Add：追加一条（文本为空返回 <0），成功返回新下标（>=0），<0 失败。 */
+int  BoardTasks_Count(void);
+int  BoardTasks_Get(int i, char* text, int n, int* done);
+int  BoardTasks_SetDone(int i, int done);
+int  BoardTasks_Add(const char* text);
+
+/* 聊天记录（按会话对象号码各一份 /YMGUI/DATA/CHAT_<号码>.TXT）。
+ * Load：读该对象的历史记录到 out（NUL 结尾；每行 "me\t文本\n"），返回字节数（>=0，
+ *       无记录=0），out 太小或出错返回 <0。
+ * Append：追加一条 "me\t文本\n" 并落盘；0 成功，<0 失败。 */
+int  BoardChat_Load(const char* peer, char* out, int n);
+int  BoardChat_Append(const char* peer, const char* text);
+
 /* ---- 蓝牙收文件（P5，2026-10-10）----
  * 链路：手机 --(经典蓝牙 SPP)--> ESP32 --(SPI 从机)--> STM32 --(FatFs)--> TF 卡
  *                                                       --> 图库导入 --> 相册可见

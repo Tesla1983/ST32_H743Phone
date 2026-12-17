@@ -57,6 +57,7 @@
 #include "sd_card.h"
 #include "fatfs_port.h"
 #include "img_store.h"
+#include "user_store.h"   /* P1-D：通讯录/待办/聊天持久化验收钩子 user_store_poll() */
 #include "uart_link.h"
 #include "rtc_clock.h"
 
@@ -1022,6 +1023,9 @@ int main(void)
         /* 写文件夹具：把 PC 侧的测试图分片送进 TF 卡（见 img_store.h 的 g_img_mk）。
          * 它不碰 QSPI，所以不必放在渲染之前 —— 但挨着放便于一眼看清顺序。 */
         { PERF_T0(); img_store_mk_poll(); PERF_T1(PERF_SVC_IMG_MK); }
+
+        /* P1-D 用户数据验收钩子：只在 SWD 写 g_db_test 非 0 时执行一次，常态 1 次判断。 */
+        user_store_poll();
 
         /* ESP32 上行链路：把 ISR 收进环形缓冲的字节抽出来组帧、校验、解析。
          * 不碰 QSPI、不碰屏幕，放哪都行；挨着放只是为了让顺序一眼看清。 */

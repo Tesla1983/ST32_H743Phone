@@ -78,7 +78,7 @@ probe-rs reset    $P                            # ⚠ must reset after download,
 ## Firmware capabilities
 
 - **Desktop Shell**: three desktop pages (swipeable launcher), recent tasks, quick pull-down panel (control center), status bar, a 3×2 folder grid on the File Manager root page, settings page (with scrolling container + scrollbar, added in this project).
-- **16 apps**: Tasks · Music · Gallery · Settings · Clock · Weather · Notes · Calculator · Phone · SMS · Contacts · Recorder · Files · Gyroscope · Camera · Browser. Real hardware capability vs. UI demo is distinguished below:
+- **16 apps**: Tasks · Music · Gallery · Settings · Clock · Weather · Notes · Calculator · Phone · Chat · Contacts · Recorder · Files · Gyroscope · Camera · Browser. Real hardware capability vs. UI demo is distinguished below:
 
 | App | Kind | Data & hardware |
 |---|---|---|
@@ -91,10 +91,10 @@ probe-rs reset    $P                            # ⚠ must reset after download,
 | Weather | Real (needs ESP32) | Multi-city weather fetched via the ESP32 link (SPI1, UART8 fallback) |
 | Clock | Real | Stopwatch timing driven by the system tick |
 | Calculator | Real | Local four-function arithmetic |
-| Tasks | UI demo | 5 built-in sample tasks + local check/add (not persisted) |
-| Contacts | UI demo | 4 built-in sample contacts + search filter |
+| Tasks | Real | Task text / checked state / added items persisted in TF card `/YMGUI/DATA/TASKS.TXT` (up to 5) |
+| Contacts | Real | Add / edit / delete / search persisted in TF card `/YMGUI/DATA/CONTACTS.TXT` (up to 8, 4 defaults) |
 | Phone | UI demo | Simulated dialing, no call is placed (no cellular module) |
-| SMS | UI demo | Edit and send-state demo, no message is sent |
+| Chat | Real (local) | Per-peer conversation history saved in TF card `/YMGUI/DATA/CHAT_<number>.TXT`, history reloadable; **does not send SMS or use a network** |
 | Gyroscope | UI demo | Simulated attitude by dragging, no sensor attached |
 | Camera | UI demo | Mock viewfinder, camera not used |
 | Browser | UI demo | Demo page, web pages are not loaded |

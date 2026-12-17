@@ -370,6 +370,178 @@ int BoardNote_Save(int i, const char* text)
     return -1;
 }
 
+/* ===================== 本机用户数据（P1-D）：内存桩 =====================
+ * 宿主没有 TF 卡：用静态数组模拟 /YMGUI/DATA/*.TXT 的默认内容与增删改。
+ * 默认值与板级 user_store.c 完全一致（4 联系人 / 3 待办），这样 selftest
+ * 在宿主与板端行为一致；修改在进程内保留（模拟"卡上已落盘"）。 */
+
+static char s_host_c_name[8][24];
+static char s_host_c_num[8][20];
+static int  s_host_c_n = 0;
+static int  s_host_c_init = 0;
+
+static char s_host_t_text[5][40];
+static unsigned char s_host_t_done[5];
+static int  s_host_t_n = 0;
+static int  s_host_t_init = 0;
+
+static char s_host_chat_peer[24];
+static char s_host_chat_buf[1024];
+static int  s_host_chat_n = 0;
+
+static void host_copy_text(char* dst, int cap, const char* src)
+{
+    int n = 0;
+    if (dst == NULL || cap <= 0) return;
+    if (src != NULL)
+        while (src[n] != 0 && n < cap - 1) { dst[n] = src[n]; ++n; }
+    dst[n] = 0;
+}
+
+static void host_contacts_init(void)
+{
+    static const char* const dn[4] = {"小米", "阿明", "小雨", "工作室"};
+    static const char* const dm[4] = {"13800000001", "13800000002", "13800000003", "01000000000"};
+    if (s_host_c_init) return;
+    for (int i = 0; i < 4; ++i)
+    {
+        host_copy_text(s_host_c_name[i], 24, dn[i]);
+        host_copy_text(s_host_c_num[i], 20, dm[i]);
+    }
+    s_host_c_n = 4;
+    s_host_c_init = 1;
+}
+
+int BoardContacts_Count(void)
+{
+    host_contacts_init();
+    return s_host_c_n;
+}
+
+int BoardContacts_Get(int i, char* name, int n, char* number, int m)
+{
+    host_contacts_init();
+    if (i < 0 || i >= s_host_c_n) return -1;
+    if (name) host_copy_text(name, n, s_host_c_name[i]);
+    if (number) host_copy_text(number, m, s_host_c_num[i]);
+    return 0;
+}
+
+int BoardContacts_Save(int i, const char* name, const char* number)
+{
+    host_contacts_init();
+    if (name == NULL || number == NULL || name[0] == 0 || number[0] == 0) return -2;
+    int idx;
+    if (i < 0)
+    {
+        if (s_host_c_n >= 8) return -3;
+        idx = s_host_c_n++;
+    }
+    else
+    {
+        if (i >= s_host_c_n) return -2;
+        idx = i;
+    }
+    host_copy_text(s_host_c_name[idx], 24, name);
+    host_copy_text(s_host_c_num[idx], 20, number);
+    return idx;
+}
+
+int BoardContacts_Delete(int i)
+{
+    host_contacts_init();
+    if (i < 0 || i >= s_host_c_n) return -2;
+    for (int k = i; k + 1 < s_host_c_n; ++k)
+    {
+        host_copy_text(s_host_c_name[k], 24, s_host_c_name[k + 1]);
+        host_copy_text(s_host_c_num[k], 20, s_host_c_num[k + 1]);
+    }
+    s_host_c_n--;
+    return 0;
+}
+
+static void host_tasks_init(void)
+{
+    static const char* const dt[3] = {"计划一次小旅行", "画一点新想法", "停下来休息片刻"};
+    if (s_host_t_init) return;
+    for (int i = 0; i < 3; ++i)
+    {
+        host_copy_text(s_host_t_text[i], 40, dt[i]);
+        s_host_t_done[i] = 0;
+    }
+    s_host_t_n = 3;
+    s_host_t_init = 1;
+}
+
+int BoardTasks_Count(void)
+{
+    host_tasks_init();
+    return s_host_t_n;
+}
+
+int BoardTasks_Get(int i, char* text, int n, int* done)
+{
+    host_tasks_init();
+    if (i < 0 || i >= s_host_t_n) return -1;
+    if (text) host_copy_text(text, n, s_host_t_text[i]);
+    if (done) *done = s_host_t_done[i] ? 1 : 0;
+    return 0;
+}
+
+int BoardTasks_SetDone(int i, int done)
+{
+    host_tasks_init();
+    if (i < 0 || i >= s_host_t_n) return -2;
+    s_host_t_done[i] = done ? 1 : 0;
+    return 0;
+}
+
+int BoardTasks_Add(const char* text)
+{
+    host_tasks_init();
+    if (text == NULL || text[0] == 0) return -2;
+    if (s_host_t_n >= 5) return -3;
+    host_copy_text(s_host_t_text[s_host_t_n], 40, text);
+    s_host_t_done[s_host_t_n] = 0;
+    return s_host_t_n++;
+}
+
+int BoardChat_Load(const char* peer, char* out, int n)
+{
+    if (out == NULL || n <= 0) return -2;
+    out[0] = 0;
+    if (peer == NULL) peer = "";
+    if (s_host_chat_n > 0 && !strcmp(peer, s_host_chat_peer))
+    {
+        int k = s_host_chat_n < n - 1 ? s_host_chat_n : n - 1;
+        memcpy(out, s_host_chat_buf, (size_t)k);
+        out[k] = 0;
+        return k;
+    }
+    return 0;
+}
+
+int BoardChat_Append(const char* peer, const char* text)
+{
+    if (text == NULL || text[0] == 0) return -2;
+    if (peer == NULL) peer = "";
+    if (strcmp(peer, s_host_chat_peer) != 0)
+    {
+        host_copy_text(s_host_chat_peer, 24, peer);
+        s_host_chat_n = 0;
+        s_host_chat_buf[0] = 0;
+    }
+    int tlen = (int)strlen(text);
+    if (s_host_chat_n + 3 + tlen + 1 >= (int)sizeof(s_host_chat_buf)) return -4;
+    s_host_chat_buf[s_host_chat_n++] = 'm';
+    s_host_chat_buf[s_host_chat_n++] = 'e';
+    s_host_chat_buf[s_host_chat_n++] = '\t';
+    for (int i = 0; i < tlen; ++i) s_host_chat_buf[s_host_chat_n++] = text[i];
+    s_host_chat_buf[s_host_chat_n++] = '\n';
+    s_host_chat_buf[s_host_chat_n] = 0;
+    return 0;
+}
+
 /* ===================== 蓝牙收文件（无对端）===================== */
 
 int BoardBt_Start(void) { return -2; }

@@ -102,7 +102,7 @@ static const PhoneLangEntry s_dict[] =
     { "笔记",                   "Notes" },
     { "计算器",                 "Calculator" },
     { "电话",                   "Phone" },
-    { "短信",                   "Messages" },
+    { "聊天",                   "Chat" },
     { "通讯录",                 "Contacts" },
     { "录音机",                 "Recorder" },
     { "文件管理",               "Files" },

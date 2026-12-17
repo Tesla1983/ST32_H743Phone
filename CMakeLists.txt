@@ -255,6 +255,9 @@ set(APP_SRC
 	# 流式处理，峰值 RAM 只有 6 KB，与图片尺寸无关（详见 src/img_store.h 顶部）。
 	# 目录扫描表 img_scan_* 也被文件管理器与**音乐**复用（表只有一张，串行使用）。
 	src/img_store.c
+	# 用户数据持久化（P1-D，2026-12-18）：通讯录 / 待办 / 聊天记录 → /YMGUI/DATA/*.TXT。
+	# 走同一份 FatFs 挂载；缓冲放 SRAM2（.bss_sram2），不占 DTCM/heap0。
+	src/user_store.c
 	# ---- 音频（2026-10-12，出货常驻）----
 	# es8311.c   ES8311 的控制通道：I2C1（PB6/PB7）+ 寄存器序列 + 音量（REG32）。
 	# audio_out.c 出音通道：I2S2（PC6/PD3/PB9/PB15|PC1/PC2）+ DMA1_Stream2 循环双缓冲。
