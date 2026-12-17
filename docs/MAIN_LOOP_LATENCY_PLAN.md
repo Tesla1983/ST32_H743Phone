@@ -226,12 +226,35 @@ python tools/loop_concurrency_check.py --keep-gallery   # 不清空图库（计�
 
 - 拍内忙时 max **68 ms**、>16 ms 拍数 **14**；`g_tick_ms_max=69`、`g_tick_ms_over20=14`；
 - 手动 BMP 导入正常：`rc=0`、`out_bytes=49152`、14 片、图库 0→1；触摸滑动 `home_index 0→1`、`busy_ticks/refr=13/13`；`g_fault=0`、`g_shell_rc=0`；
-- ❌ **音频欠载（预期中的关键问题被证实）**：`g_ao_under_dma` 增量 **26**、`g_ao_underrun` 增量 **26**（`g_wav_underrun=0`）；与 `IMG max=57 ms` 的擦写切片吻合 ⇒ **播放期间做 QSPI 扇区擦写会打断音频补数**；
-- RENDER 9 ms / WAV 19 ms 也出现在导入窗口内 —— 分别是全屏重绘与 TF 读被 57 ms 擦写切片放大的单拍排队，不是各自独立慢路径（热路径 TOUCH/UART/RNG/SPI/BT/PWM 全为 0）。
+- ⚠ **首版报的欠载 26 次是取样时机误报（见 §8.4 归因）**：脚本先 `stop_music()` 再读 `g_ao_under_dma`；停播淡出（≥300 ms）里 `wav_play_stop()` 已清 feeder、环被抽干，DMA 半缓冲缺口每次停播被记 +10~13（纯播放无导入也一样）。窗口内实际欠载 = 0。
+- RENDER 9 ms / WAV 19 ms 也出现在导入窗口内 —— 是各自被擦写切片放大的单拍排队，不是独立慢路径（热路径 TOUCH/UART/RNG/SPI/BT/PWM 全为 0）。
 
 ### 8.3 结论与下一步（按 §7 先测后改）
 
 - 热路径（TOUCH/UART/RNG/SPI/BT/PWM）单拍全部 **< 1 ms**，无需改动；
-- 唯一需要治理的是 **播放/录音活跃期的 QSPI 擦写切片**：播放时导入会 26 次欠载；
-- 建议按 §7.1 实施：音频活跃时把 >10 ms 的扇区擦写**延后**（导入状态机在无擦写请求时继续做读/转码小步；擦写等静音/暂停/导出结束再做），复测到 `g_ao_under_dma` 增量 0；
-- S4（接 ESP32 四重并发）与 S5（缓解后回归）待下一轮。
+- **S5「延后擦写」经实测不需要做**：单次 48~57 ms 的 QSPI 擦写切片在音频环余量（最低 4096 半字≈42 ms + DMA 双半缓冲 ≈42 ms ≈ **84 ms**）之内，窗口内 `g_ao_under_dma` 保持 0；延后反而会让导入在整首曲目（TOKYOHOT.WAV ≈77 s）期间卡住；
+- 需修正的是压测脚本取样时机（已在 §8.4 修正并复测 PASS）；
+- 残余观察项：JPEG 长图导入历史最坏切片约 98 ms（> 84 ms 余量）—— 若后续 S4/JPEG 并发复现欠载，再按 §7.1 治理。
+
+### 8.4 S5 归因与修正后复测（2026-12-17）
+
+**归因实验（同固件、192×128 BMP、音乐播放）**
+
+| 实验 | 条件 | 结果 |
+|---|---|---|
+| 原脚本首/次跑 | 导入 + 触摸 + 轮询，读欠载在 `stop_music()` **之后** | `under_dma=26` / `13`，`ring_used_min=0`，`under_short=2048`，`under_first_ms=898~2491` |
+| A/B（无轮询） | 音乐 + 无效路径(1 次 SWD 写) vs 音乐+BMP 导入(14 片/54 ms) | 两者 `under_dma=0`；B 环最低 6144 半字(63 ms) |
+| C | 纯播放 + 低频 SWD 轮询（无导入） | `under_dma=0` |
+| H | 纯播放：2 s 盲等读 0；连读 5 次仍 0；**`stop_music()` 后跳到 10** | 停播本身产生欠载计数（rmin=0, short=2048） |
+| G | 盲窗口（音乐+BMP 导入+触摸，零 SWD 3 s）后**首读** | **`under_dma=0`**，rmin=4096 半字(42 ms)，切片 49 ms，busy_ticks/refr=26/26 |
+
+⇒ 26/13 来自停播淡出阶段（`wav_play_stop` 清 feeder 后环抽干、DMA 用 hold 填半缓冲），与导入窗口无关。
+
+**脚本修正**：`tools/loop_concurrency_check.py` 把 `g_ao_under_dma / g_ao_underrun / g_wav_underrun` 锁存移到 `stop_music()` **之前**（窗口/蓝牙等待结束后立即读），并在文首注明该取样约定。
+
+**修正后 `--no-bt` 复测（PASS，0 失败）**
+
+- `g_ao_under_dma=0`、`g_ao_underrun=0`、`g_wav_underrun=0`（`playing_mid=1`）；
+- `IMG max 55 ms（>2ms 13 次）`、`WAV 11 ms`、`RENDER 9 ms`、热路径 6 槽 `max_ms=0`；
+- `loop busy max 66 ms / over16=2`、`g_tick_ms_max=67`、`g_tick_ms_over20=2`；
+- 导入 `rc=0 / out_bytes=49152 / slices=14 / 图库 0→1`；触摸 `home_index 0→1`、`busy_ticks/refr=13/13`；`g_fault=0`、`g_shell_rc=0`。

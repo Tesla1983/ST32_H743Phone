@@ -28,6 +28,10 @@
   - 音乐：TF 卡上有 /YMGUI/MUSIC/TOKYOHOT.WAV（g_wav_test=1 固定播放它）
   - 蓝牙：ESP32 在线且 bt_file 自测可用（$?BTF,TEST）
   - 触摸：g_bdtap_* 注入 + home_index 可读
+
+⚠ 取样时机（2026-12-17 修正）：g_ao_under_dma / g_ao_underrun 必须在 stop_music()
+  之前锁存。停播淡出期间 wav_play_stop() 已清 feeder，环被抽干，DMA 半缓冲缺口会被记入
+  g_ao_under_dma（纯播放无导入也会 +10~13），先停后读会把停播阶段错算进并发窗口。
 """
 
 import argparse
@@ -371,16 +375,19 @@ def main():
               % (bt["done"], bt["rc"], bt["bytes"], want, bt["err"],
                  bt["imp_final"], bt["count_final"]))
 
-    # ---------- 停音乐，读全部结果 ----------
+    # ---------- 音频欠载必须在 stop_music() 之前锁存 ----------
+    # ⚠ stop_music() 的淡出（≥300 ms）里 wav_play_stop() 已清 feeder，环形缓冲会被抽干，
+    #   dma_fill_half 会把这段按类记成 g_ao_under_dma/g_ao_underrun（与导入窗口无关）。
+    #   实验证实：纯播放、不做任何导入，stop 时也会 +10~13。所以先在窗口末尾读，再停播。
+    under_dma = rd1("g_ao_under_dma") if has("g_ao_under_dma") else -1
+    under_all = rd1("g_ao_underrun") if has("g_ao_underrun") else -1
+    wav_und = rd1("g_wav_underrun") if has("g_wav_underrun") else -1
+
+    # ---------- 停音乐，读其余结果 ----------
     music_stopped = True
     if use_music:
         music_stopped = stop_music()
         time.sleep(0.2)
-
-    # 音频欠载（窗口内清零后累计）
-    under_dma = rd1("g_ao_under_dma") if has("g_ao_under_dma") else -1
-    under_all = rd1("g_ao_underrun") if has("g_ao_underrun") else -1
-    wav_und = rd1("g_wav_underrun") if has("g_wav_underrun") else -1
 
     tick_max = rd1("g_tick_ms_max")
     tick_o20 = rd1("g_tick_ms_over20")
