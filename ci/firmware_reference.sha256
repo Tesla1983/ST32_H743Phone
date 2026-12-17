@@ -2478,5 +2478,8 @@
 # DTCM 静态 43,520 -> 44,248（phone_shell app 状态/控件）；FLASH 1,710,624 B（81.57%）。
 # 验证：user_data_check.py 全 PASS（写入→重载→掉电重启保持→清理）、宿主 ci_check_host.sh 通过
 # （selftest 适配新交互 + 13/13 两遍一致，page2 截图因「短信→聊天」变化属预期）、verify_board_image 全量一致。
-12a322dd5d79692d9ff206c6e27973b9920c35e65f87c982bf6521e5ddc5ab59  ymgui-h743.bin
-b3d21afb8d5dc4f2749e7ac880be81100279e6587df87ee77322b2e8cd9b688d  ymgui-h743.elf
+# 【2026-12-18 收尾：补齐英文翻译表缺键（WiFi/蓝牙/已连接/已开启/已关闭/等待同步）+ 残留「短信」文案改「聊天」】
+# text +80 B；FLASH 1,710,704 B（81.57%）；SRAM2/DTCM 不变。
+# 验证：tools/check_lang_keys.py PASS*（无缺失）；宿主 ci_check_host.sh 通过；verify_board_image 全量一致。
+f3a954389700bc5318944a962c49db8c7d8ce482336b4c775f5f7bcf79859242  ymgui-h743.bin
+95f98d122ce6931e0011ec89db5dfde12510c4facd2ddcd80311d9bd64d95efd  ymgui-h743.elf

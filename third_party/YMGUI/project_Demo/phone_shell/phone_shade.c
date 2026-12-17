@@ -114,7 +114,7 @@ static void notification_draw(GYOBJ obj, GYSURFACE surface, const GYrect* a)
 	GYrect icon = {a->x + 9, a->y + 13, 24, 24};
 	PhoneUI_rounded(s, &icon, message ? RGB(64, 143, 217) : RGB(193, 147, 66), 5, 255);
 	PhoneUI_draw_text(s, message ? "信" : "晴", WHITE, 2, a->x + 21, a->y + 16);
-	const char* title = message ? "小雨 · 短信" : "天气提醒";
+	const char* title = message ? "小雨 · 聊天" : "天气提醒";
 	const char* detail = message ? "今天一起去散步吗？" : "今天晴，适合出门";
 	PhoneUI_draw_text(s, title, WHITE, 2, a->x + 44 + PhoneUI_text_width(title, 2) / 2, a->y + 6);
 	PhoneUI_draw_text(s, detail, RGB(162, 174, 198), 2, a->x + 44 + PhoneUI_text_width(detail, 2) / 2, a->y + 28);

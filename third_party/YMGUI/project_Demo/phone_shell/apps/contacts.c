@@ -308,7 +308,7 @@ static void app_create(GYOBJ view)
 	state.selected = PhoneUI_label_ex(view, 24, 284, 182, "请选择联系人", MUTED, 2);
 	state.page_btn = PhoneUI_button(view, 212, 280, 84, 30, "下一页", contact_page, RGB(114, 142, 169));
 	state.btn_call = PhoneUI_button(view, 24, 316, 130, 36, "电话", contact_call, PhoneApps_Get(PHONE)->color);
-	state.btn_msg  = PhoneUI_button(view, 166, 316, 130, 36, "短信", contact_message, PhoneApps_Get(MESSAGES)->color);
+	state.btn_msg  = PhoneUI_button(view, 166, 316, 130, 36, "聊天", contact_message, PhoneApps_Get(MESSAGES)->color);
 	state.btn_edit = PhoneUI_button(view, 24, 358, 130, 36, "编辑", contact_edit, RGB(114, 142, 169));
 	state.btn_add  = PhoneUI_button(view, 166, 358, 130, 36, "新增", contact_add, PhoneApps_Get(CONTACTS)->color);
 
