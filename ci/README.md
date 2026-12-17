@@ -21,3 +21,19 @@
 
 # 22ec63a893c1b4d3f0eed19734a130cab98b5fe94e20c83237ae89e29ad09c22  ymgui-h743.bin
 # 8569865bc3628118862c80ea5a515c1813a17e0088d16fa4a8fbf262ca38381f  ymgui-h743.elf
+
+---
+
+## 尺寸预算闸门（与参考哈希互补）
+
+`ci/check_size_budget.py` + `ci/size_budget.json`：检查 STM32 与 ESP32 固件的
+FLASH / 分区 / DTCM(heap0) / AXI(heap1) / D2·D3 SRAM / IRAM / DRAM 是否在预算内。
+CI 的 `build` job 在哈希闸门前跑 STM32 侧，`esp32-build` job 在构建后跑 ESP32 侧。
+
+```bash
+# 本机（Windows Git Bash / Linux 均可，只依赖 python3）
+python3 ci/check_size_budget.py stm32 build/ymgui-h743.elf build/ymgui-h743.bin
+python3 ci/check_size_budget.py esp32 firmware/esp32_uplink   # 需先有 build/esp32_com8_wifi.bin 与 build/size.json
+```
+
+当前用量、阈值口径、超预算时的归属调整办法见 `docs/SIZE_BUDGET.md`。

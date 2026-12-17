@@ -62,3 +62,12 @@
 | R2-P0-2 | **ESP32 固件进入 CI** | `.github/workflows/firmware-build.yml` 新增 `esp32-build` job（`espressif/idf:v6.1` 容器，构建 `firmware/esp32_uplink/`，上传 bin/elf）；本地干净目录同配置构建通过（bin 1,324,336 B） | ✅ 已实施（2026-12-18） |
 | R2-P0-3 | **SPI 心跳 / 失联降级 UART8 / 协议版本与序号去重** | SPI status `bit1`=从机存活；1200 ms 无存活→降级（命令走 UART8，清未发命令环）；降级每 100 ms 探测、连续 3 次存活恢复；ESP32 SPI 静默 >1 s 自动把帧输出切回 UART0；`$?PING` 回 `<proto=1.3>,<caps=3>`；命令 `#<seq>$?...` 重试复用序号、对端重复 seq 只重放缓存 `$!RS` 不重执行；新增 `tools/link_health_check.py` | ✅ 已实施并上板验证（2026-12-18） |
 | R2-P0-4 | **文档一致性** | `LICENSE.md`（ESP32 源码位置）、ESP32 CMake/源码注释 v6.0.3→v6.1、README 命令口 GPIO16→GPIO22/现行口表、HARDWARE 旧设计加历史抬头、`docs/ESP32_LINK_PROTOCOL.md` 升 v1.3、本清单 P1-2 更新 | ✅ 已实施（2026-12-18） |
+
+## 第三轮 P1（按序推进，2026-12-18 起）
+
+| # | 项 | 动作 / 验收 | 状态 |
+|---|---|---|---|
+| R3-P1-A | **Flash/RAM 分区预算进 CI** | 新增 `ci/check_size_budget.py` + `ci/size_budget.json` + `docs/SIZE_BUDGET.md`：STM32（FLASH 2 MB、DTCM heap0 门槛 36 KB、AXI heap1 门槛 128 KB、SRAM1~4 90% 红线、段重叠/越界硬断言）与 ESP32（factory 2 MB 分区 85% 红线、分区表不越 4 MB、IRAM 97% / DRAM 94% / RTC SLOW 95% 红线）双侧闸门；CI `build` 与 `esp32-build` job 各加一步；纯 Python ELF 解析不依赖交叉工具链 | ✅ 已实施 |
+| R3-P1-B | **存储异常与掉电恢复测试** | 针对 TF 卡/FatFs + W25Q128 图库索引，补故障注入（SWD 注错/写一半/坏索引/掉电复位）与恢复验收脚本；必要时修恢复路径 | ⏳ 进行中 |
+| R3-P1-C | **JPEG 大图长图切片耗时优化** | 最坏切片 ~98 ms 超音频环余量 ≈84 ms；把单拍擦写/转码拆到预算内，回归 `img_slice_check.py` / 音频 0 欠载 | ⏳ 待开始 |
+| R3-P1-D | **真实功能：联系/任务持久化 + 聊天应用** | 通讯录/待办落盘（TF/QSPI 持久化 + 掉电安全）与聊天应用真实消息流 | ⏳ 待开始 |

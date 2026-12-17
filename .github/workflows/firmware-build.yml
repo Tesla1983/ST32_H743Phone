@@ -84,6 +84,11 @@ jobs:
           echo "--- 各段明细（顶层 5 个大段）---"
           arm-none-eabi-size -A build/ymgui-h743.elf | sort -k2 -n -r | head -6
 
+      # ---- 尺寸预算闸门：FLASH 2 MB / DTCM(heap0) / AXI(heap1) / D2-D3 SRAM ----
+      # 阈值在 ci/size_budget.json，口径与当前余量见 docs/SIZE_BUDGET.md。
+      - name: 尺寸预算闸门（Flash / RAM）
+        run: python3 ci/check_size_budget.py stm32 build/ymgui-h743.elf build/ymgui-h743.bin
+
       # ---- 3. 可复现性闸门：与板上固件（参考哈希）逐字节比对 ----
       - name: 可复现性检查（CI 产物 vs 参考固件）
         run: python3 ci/check_firmware_hash.py build ci/firmware_reference.sha256
@@ -168,6 +173,17 @@ jobs:
           idf.py -B build build
           ls -l build/esp32_com8_wifi.bin build/esp32_com8_wifi.elf
           sha256sum build/esp32_com8_wifi.bin
+
+      # ---- 尺寸预算闸门：factory 分区 2 MB / IRAM / DRAM / RTC SLOW ----
+      - name: 尺寸预算闸门（Flash 分区 / RAM）
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          cd firmware/esp32_uplink
+          idf.py size --format json2 --output-file build/size.json
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" ../../ci/check_size_budget.py esp32 .
 
       - name: Upload ESP32 artifacts
         uses: actions/upload-artifact@v4

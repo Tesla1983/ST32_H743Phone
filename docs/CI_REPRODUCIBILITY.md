@@ -13,6 +13,7 @@
 | 装工具链              | 钉死 **Arm GNU Toolchain 14.3.Rel1**，官方 tar.xz 直下 + 缓存                                                                       | 下载源变了                               |
 | Configure / Build | `cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -G Ninja` → `cmake --build build --target ymgui-bin` | 干净环境下编不出来（依赖退化）                     |
 | 可复现性闸门            | `ci/check_firmware_hash.py build ci/firmware_reference.sha256`                                                             | **编出来的不是板上那份**，详细见 §3               |
+| 尺寸预算闸门            | `ci/check_size_budget.py stm32 …`（FLASH / DTCM heap0 / AXI heap1 / SRAM1~4）；`esp32-build` job 里对 factory 分区 / IRAM / DRAM / RTC SLOW 跑同脚本 | 某个内存区超预算或越界，口径见 `docs/SIZE_BUDGET.md` |
 | 上传产物              | elf / bin / hex / map，保留 30 天                                                                                              | —                                   |
 
 参考哈希存在 `ci/firmware_reference.sha256`，它代表的是**板上正在跑的固件**（确立方法见 §2）。
