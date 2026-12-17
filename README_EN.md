@@ -47,6 +47,8 @@ Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`
 
 The full pin-header map is in [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md).
 
+The ESP32-side firmware source is in this repository under [`firmware/esp32_uplink/`](firmware/esp32_uplink/) (ESP-IDF: WiFi STA / Bluetooth SPP / NTP time & weather / GeoIP city / radio switches / Bluetooth file receive); the link protocol is documented in [`docs/ESP32_LINK_PROTOCOL.md`](docs/ESP32_LINK_PROTOCOL.md).
+
 ---
 
 ## Software composition
@@ -126,6 +128,7 @@ src/          Firmware source (bare-metal); linker/ link scripts (DTCM/SRAM1/SRA
 third_party/  Third-party libraries (YMGUI / FatFs / fonts / phone_shell)
 tools/        Host-side Python diagnostics/acceptance scripts (SWD read/write, no recompile or reset needed)
 host_check/   Host build stubs, --selftest, three UI comparison scripts and raw565 export
+firmware/esp32_uplink/  ESP32 coprocessor firmware source (ESP-IDF: WiFi / Bluetooth SPP / NTP / weather)
 docs/         Design / pin-map / acceptance docs (HEADER_PINOUT.md, hw_ref/, etc.)
 ci/           Firmware reference hashes + byte-by-byte comparison gate
 build/        Build artifacts (must be named build, gitignored)

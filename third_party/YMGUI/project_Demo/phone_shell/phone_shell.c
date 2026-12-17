@@ -61,7 +61,7 @@ static GYOBJ boot_logo, boot_bar, power_bar, power_title, restart_button;
 static GYOBJ recent_cards[APP_COUNT], home_buttons[APP_COUNT];
 static GYOBJ recent_empty, recent_count;
 static GYOBJ home_wx_city, home_wx_updated, home_wx_temp;
-static GYOBJ home_wx_cond, home_wx_highlow, home_wx_aux;
+static GYOBJ home_wx_cond, home_wx_highlow;
 static int scene = BOOT, current_app = -1, busy = 0, clearing = 0, splash_elapsed = 0;
 /* 出厂默认 50（用户 2026-10-04 决策：全亮刺眼）。
  * ⚠ 这个初值只在"没读到有效配置"时起作用；正常上电路径由 main.c 在
@@ -356,11 +356,6 @@ static void home_weather_sync(void)
     PhoneUI_text_if_changed(home_wx_temp,    hw.temp);
     PhoneUI_text_if_changed(home_wx_cond,    hw.cond);
     PhoneUI_text_if_changed(home_wx_highlow, hw.highlow);
-#if W < 280
-    PhoneUI_text_if_changed(home_wx_aux, hw.aux_narrow);
-#else
-    PhoneUI_text_if_changed(home_wx_aux, hw.aux);
-#endif
 }
 
 /* 每 250 ms 把上行链路的数据刷进界面。
@@ -1795,19 +1790,19 @@ static void build_home(void)
 	home_clock_c = PhoneUI_left_label(pages[0], 90, 9, 22, ":", WHITE, 1);
 	home_clock_m = PhoneUI_left_label(pages[0], 110, 9, 70, net_mm(), WHITE, 1);
 	home_date = PhoneUI_left_label(pages[0], 25, 75, 272, net_date(), RGB(232, 230, 243), 0);
-	/* 桌面天气卡片（2026-12-17 新版）：276×104，信息层级
-	 *   地点 + 更新时间 / 当前温度 + 天气状态 + 高低温 + 天气图标 / 辅助指标。
-	 *   原顶部的占位文案已移除，不再放任何替代句。
+	/* 桌面天气卡片（2026-12-17 重排 v3）：276×104，删去湿度/PM2.5/AQI 辅助行，
+	 *   只保留 地点 / 当前温度 / 天气状态 / 高低温 / 更新时间 / 天气图标。
+	 *   层级：温度 36px（title）为视觉重点 → 地点、状态 24px（regular）→
+	 *   更新时间、高低温 18px（small）辅助；原顶部占位文案已移除、无替代句。
 	 *   底部 y=227，距第一页图标 y=238 仍有 11px，不遮挡桌面。 */
 	GYOBJ widget = PhoneUI_panel(pages[0], 22, 123, 276, 104, RGB(68, 71, 110));
 	widget->draw_cb = PhoneUI_glass_draw;
-	home_wx_city    = PhoneUI_left_label(widget, 10,  3, 148, "", WHITE, 2);
-	home_wx_updated = PhoneUI_left_label(widget, 158, 6, 108, "", RGB(190, 192, 214), 2);
-	home_wx_temp    = PhoneUI_left_label(widget, 10, 25,  92, "--", WHITE, 3);
-	home_wx_cond    = PhoneUI_left_label(widget, 100, 28, 96, "", RGB(224, 224, 240), 2);
-	home_wx_highlow = PhoneUI_left_label(widget, 100, 50, 96, "", RGB(190, 192, 214), 2);
-	home_wx_aux     = PhoneUI_left_label(widget, 10, 80, 256, "", RGB(190, 192, 214), 2);
-	GYOBJ weather = YMGUI_Creat_Obj_Creat(widget, 214, 26, 52, 52);
+	home_wx_city    = PhoneUI_left_label(widget,  14,  6, 152, "", WHITE, 0);
+	home_wx_updated = PhoneUI_left_label(widget, 170, 10,  94, "", RGB(190, 192, 214), 2);
+	home_wx_temp    = PhoneUI_left_label(widget,  14, 33, 112, "--", WHITE, 3);
+	home_wx_cond    = PhoneUI_left_label(widget,  14, 72, 104, "", RGB(224, 224, 240), 0);
+	home_wx_highlow = PhoneUI_left_label(widget, 120, 75, 140, "", RGB(190, 192, 214), 2);
+	GYOBJ weather = YMGUI_Creat_Obj_Creat(widget, 212, 26, 52, 52);
 	weather->draw_cb = PhoneUI_weather_draw;
 	home_weather_sync();
 

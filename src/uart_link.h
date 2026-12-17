@@ -349,11 +349,9 @@ void BoardNet_WeatherText(char* out, int n);  /* "<city> 晴 / 20℃"；无 city
  * 格式化（℃/--/高低温组合）全在这一层，与 BoardNet_WeatherText 同一纪律。 */
 typedef struct {
     char city[16];        /* UTF-8 城市名；空串 = 无 */
-    char cond[12];        /* 天气文本 "小雨" / "等待天气" */
+    char cond[16];        /* 天气文本 "小雨" / "等待天气"（12 字节 UTF-8 + NUL） */
     char temp[10];        /* "5°" / "--" */
     char highlow[24];     /* "高 9°  低 6°"；无数据为空串 */
-    char aux[56];         /* "湿度 100%  PM2.5 31  AQI 111" */
-    char aux_narrow[32];  /* 窄屏版："湿度 100%  AQI 111" */
     char updated[14];     /* "更新 21:52"；无数据为空串 */
     int  has_data;        /* 1 = 收到过有效 $WD */
 } BoardNetHomeWeather;

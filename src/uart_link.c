@@ -1688,17 +1688,6 @@ void BoardNet_HomeWeather(BoardNetHomeWeather* out)
     else if (g_net_low_x10 != -999)
         (void)snprintf(out->highlow, sizeof(out->highlow), "低 %d°", g_net_low_x10 / 10);
 
-    /* 辅助信息：缺项显示 --，不隐藏整行 */
-    char pm[12], qa[12];
-    (void)snprintf(pm, sizeof(pm), "%d", g_net_pm25 >= 0 ? g_net_pm25 : -1);
-    (void)snprintf(qa, sizeof(qa), "%d", g_net_aqi  >= 0 ? g_net_aqi  : -1);
-    if (g_net_pm25 < 0) (void)snprintf(pm, sizeof(pm), "--");
-    if (g_net_aqi  < 0) (void)snprintf(qa, sizeof(qa), "--");
-    (void)snprintf(out->aux, sizeof(out->aux), "湿度 %d%%  PM2.5 %s  AQI %s",
-                   g_net_rh >= 0 ? g_net_rh : 0, pm, qa);
-    (void)snprintf(out->aux_narrow, sizeof(out->aux_narrow), "湿度 %d%%  AQI %s",
-                   g_net_rh >= 0 ? g_net_rh : 0, qa);
-
     if (g_net_wd_hh >= 0 && g_net_wd_mm >= 0)
         (void)snprintf(out->updated, sizeof(out->updated), "更新 %02d:%02d",
                        g_net_wd_hh, g_net_wd_mm);

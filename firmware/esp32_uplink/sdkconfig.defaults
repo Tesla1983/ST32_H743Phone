@@ -1,0 +1,163 @@
+# ============================================================================
+#  ESP32 WiFi Station —— 默认配置
+#  ESP-IDF 会以本文件为「种子」，首次构建时生成 sdkconfig。
+#  改配置请改这里（sdkconfig 是生成物，重跑 CMake 会被覆盖）。
+# ============================================================================
+
+# ---------------------------- 目标芯片 -------------------------------------
+CONFIG_IDF_TARGET="esp32"
+
+# Flash 容量：esptool 实测这颗 ESP32-D0WD-V3 是 4 MB（flash_id: 5e 4016）
+# IDF 对 esp32 的默认值是 2 MB，这里按真实硬件改成 4 MB。
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# ---------------------------- WiFi 凭据（占位符，真实值见本地 sdkconfig / sdkconfig.defaults.local）----
+CONFIG_ESP_WIFI_SSID="YOUR_WIFI_SSID"
+CONFIG_ESP_WIFI_PASSWORD="YOUR_WIFI_PASSWORD"
+# 诊断开关：y = 跳过 esp_wifi_init/start（关 WiFi，验证 3.3V 塌陷假设）；正常功能须 n
+# CONFIG_WIFI_DISABLED_TEST is not set
+
+# 0 = 断线后无限重连（500ms 起指数退避，上限 8s）
+CONFIG_ESP_MAXIMUM_RETRY=0
+
+# 可接受的最低加密等级：WPA2 PSK（家用路由器通用值）
+CONFIG_ESP_WIFI_AUTH_WPA2_PSK=y
+
+# 开机先扫描一次周围 AP，把可见列表打到串口（排查"连不上"的关键证据）
+CONFIG_ESP_WIFI_SCAN_ON_BOOT=y
+
+# 状态打印间隔（秒）
+CONFIG_ESP_WIFI_STATUS_INTERVAL_S=30
+
+# ---------------------------- 上行链路（→ STM32H743） ----------------------
+# SNTP 服务器数量：默认只有 1，而本工程配了主+备两台（ntp.aliyun.com /
+# time.pool.aliyun.com）。ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(2, ...) 会往
+# esp_sntp_config_t::servers[] 写 2 个元素，数组长度由本项决定 —— 不改成 2
+# 就是数组越界写入。
+CONFIG_LWIP_SNTP_MAX_SERVERS=2
+
+# SNTP 周期同步间隔（ms）。默认 3600000（1 小时）。
+CONFIG_LWIP_SNTP_UPDATE_DELAY=3600000
+
+# ⚠️ 必须关掉：该项默认 y，会把**首次** NTP 请求随机推迟 1~5 分钟
+# （RFC 4330 为减轻服务器瞬时压力而建议）。开着的话开机后好几分钟都拿不到
+# 时间，15 s 的同步等待必然超时，看起来就像"NTP 坏了"。
+CONFIG_LWIP_SNTP_STARTUP_DELAY=n
+
+# 天气城市码：101010100 = 北京。
+# 常用：上海 101020100 / 广州 101280101 / 深圳 101280601 / 杭州 101210101
+CONFIG_UPLINK_CITY_CODE="101010100"
+CONFIG_UPLINK_GEOIP_ENABLE=y
+CONFIG_UPLINK_GEOIP_URL="http://ip-api.com/json/?fields=status,country,regionName,city&lang=zh-CN"
+CONFIG_UPLINK_GEOIP_TIMEOUT_MS=5000
+
+# 时间帧 10 s 一次；天气 30 分钟一次
+CONFIG_UPLINK_TIME_INTERVAL_S=10
+CONFIG_UPLINK_WEATHER_INTERVAL_S=1800
+
+# -------------------- 帧与日志分口（2026-10-09 重写） ---------------------
+# 板上实证：STM32 的 PC7 实际接的是 ESP32 的 console 口（UART0 TX = GPIO1），
+# 界面上的时间一直是从 console 日志行里抠出来的（靠"取最后一个 $"兜底）。
+# 现在：**帧走 UART0(默认，匹配当前接线)、日志走另一口(UART2)**，
+# 并由 uplink_uart.c 用 esp_log_set_vprintf() 硬性接管日志输出。
+CONFIG_UPLINK_FRAME_PORT_UART0=y
+# SPI 升格为业务链路后，帧不再走 UART 帧口（UART0），UART0 改作日志口 = COM10，
+# 方便在主机的串口助手上读 ESP32 侧日志（含 SPI 从机事务计数、ready 状态、命令 hex）。
+CONFIG_UPLINK_LOG_DEST_SAME=y
+# CONFIG_UPLINK_LOG_DEST_OTHER is not set
+# CONFIG_UPLINK_LOG_DEST_UART0 is not set
+
+# 命令口（收 STM32 的 $? 命令）：默认 = 帧口之外的另一个口（UART2 / GPIO16）。
+#
+# 实测（2026-10-09）：把 PC6 临时切成带上拉/下拉的输入去**读**外部电平，
+#   PC7=1（被对端 TX 空闲高电平驱动，方法有效）、PC6=0 ⇒ PC6 没接在 GPIO3 上。
+#   选 OTHER 的意义：GPIO16 是纯 GPIO，没有任何别的器件驱动它；
+#   而 GPIO3 被板载 CH340 的 TX 驱动着，再挂一个推挽驱动源就是两个驱动器抢线。
+#
+# ⚠ 验收时若要用 PC 冒充 STM32（tools/cmd_check.py），可临时切成 SAME ——
+#   此时 PC 经 CH340 驱动 GPIO3，是**单一驱动源**，零风险。验完必须改回来。
+#   改完记得同时改 sdkconfig：sdkconfig.defaults 不会自动合入已存在的 sdkconfig。
+CONFIG_UPLINK_CMD_PORT_OTHER=y
+CONFIG_UPLINK_CMD_RX_GPIO=22
+# CONFIG_UPLINK_CMD_PORT_SAME is not set
+
+# 每帧前面补 \r\n，保证帧永远从行首开始（兜住上电残留的半个 console 行）
+CONFIG_UPLINK_FRAME_LEADING_CRLF=y
+
+# 帧不镜像到另一口（帧只在帧口出现，链路判据才清晰）
+# CONFIG_UPLINK_FRAME_MIRROR is not set
+
+# 回环自检默认关：$LB 帧会被 STM32 收下但不认识，计入它的 g_net_bad_pkts
+# CONFIG_UPLINK_LOOPBACK_SELFCHECK is not set
+
+# 921600（2026-10-09 提速，为 $!BD 大块数据通道准备）
+# 115200 传 2 KB 要 178 ms，921600 只要 22 ms。
+# ⚠ 必须与对端同步改（STM32 侧 src/main.c 的 uart_link_init 实参），
+#   只改一边 = 链路全断（时间/天气都不再更新）。
+CONFIG_UPLINK_UART_BAUD=921600
+
+# ---------------------------- 分区表 ---------------------------------------
+# 芯片实际是 4 MB，但 IDF 默认的 singleapp 表只给 app 划 1 MB
+# （固件已 891 KB → 只剩 15%），而 0x110000 之后约 2.9 MB 完全没被使用。
+# 改用工程根目录下的 partitions.csv：factory 扩到 2 MB。
+# ⚠️ 换分区表后必须重新烧录整片（至少 bootloader+分区表+app）。
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_SINGLE_APP=n
+
+# ---------------------------- 体积裁剪 -------------------------------------
+# 只做 STA，不需要 SoftAP
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+
+# ---------------------------- 日志 -----------------------------------------
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# ---------------------------- 蓝牙（双模 + 经典 SPP，2026-10-10 P0） ----------------------
+# 仅使能组件；运行时无线电默认仍 OFF（由 STM32 经 SPI 命令 ?RADIO BT ON 才开启）。
+# 符号名以 ESP-IDF v6.0.3 Kconfig 为准（部分老名已 rename，写错会静默失效）：
+#   CONFIG_LUEDROID_ENABLED  -> CONFIG_BT_BLUEDROID_ENABLED
+#   CONFIG_CLASSIC_BT_ENABLED -> CONFIG_BT_CLASSIC_ENABLED
+# SPP 依赖 BT_CLASSIC_ENABLED（Kconfig：depends on BT_CLASSIC_ENABLED）。
+# 改这里即可：sdkconfig 是生成物，idf.py build 会据 defaults 重新生成（两处自动同步）。
+CONFIG_BT_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_CLASSIC_ENABLED=y
+CONFIG_BT_SPP_ENABLED=y
+
+# ======================= 供电脆弱板：欠压应对（2026-10-18） =====================
+#
+# 背景（实机证据，见 _serial_921600.txt / .workbuddy 下的启动日志样本）：
+#   这块板在 phy_init 做 RF 校准时反复欠压复位，日志固定为
+#       W phy_init: failed to load RF calibration data (0x1102), falling back to full calibration
+#       E BOD: Brownout detector was triggered
+#   每 ~0.7 s 一轮，应用永远跑不到 WiFi 启动之后。
+#   BOD 阈值已是最低档（CONFIG_ESP_BROWNOUT_DET_LVL=0 ≈ 2.43 V）⇒ **3.3 V 真的塌了**，
+#   不可能是"阈值太敏感"，也不能靠继续降低阈值绕过（那等于让芯片在欠压下属运行，禁止）。
+#
+# 下面两项都来自 ESP-IDF v6.0.3 官方 Kconfig（components/esp_phy/Kconfig），
+# 是给"供电撑不住射频峰值电流"的场景准备的正规开关，不是自造手段。
+
+# ① 编译期就把 PHY init data 里的最大发射功率压到 10 dBm。
+#    这是**改 PHY 初始化数据本身**，在 WiFi 启动之前就生效，覆盖 phy 校准与后续所有发射；
+#    API esp_wifi_set_max_tx_power() 只能改启动之后的行为，够不到校准那一刻。
+#    Kconfig 允许范围就是 10~20（低于 10 无合法值可填）。
+#    phy_init_data.h: PHY_TX_POWER_LOWEST = LIMIT(CONFIG_ESP_PHY_MAX_TX_POWER * 4, 0, 52)
+#    ⇒ 10 dBm 即 40。
+CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=10
+
+# ② 若仍然发生过欠压复位，则**下一次** phy 初始化时自动把发射功率降到该芯片允许的最低值，
+#    给代码一个"活过校准"的机会，避免 校准 → 欠压 → 校准数据存不进去 → 再校准 的死循环。
+#    注意它是**自适应**的（仅在 esp_reset_reason()==ESP_BROWNOUT 时生效），
+#    正常供电的板子上不产生任何影响；代价是掉电重启后发射功率会被压到最低、通信距离变短。
+#    这正是我们想要的取舍：先让它能跑起来。
+CONFIG_ESP_PHY_REDUCE_TX_POWER=y
+
+# ③ CPU 主频 240 → 160 MHz（2026-10-27）。
+#    前面两项压的是"射频发射"那一下的峰值；这里压的是**基准直流电流**。
+#    ESP32 射频校准/发射时整板电流峰值主要由 RF 硬件决定（CPU 降频影响有限），
+#    但把 CPU 从 240 降到 160 MHz 能砍掉约 1/3 的常驻电流，给本就脆弱的 3.3 V
+#    电源轨多留一点余量，争取把"校准瞬间塌掉"推到"勉强扛住"。
+#    代价：单核算力下降，对本工程（WiFi 上行 + SPI 从机 + 命令解析）完全够用。
+#    若换上稳供的板子，改回 240 即可（CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240）。
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=160

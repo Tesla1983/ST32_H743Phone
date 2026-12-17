@@ -1,0 +1,22 @@
+# ESP-IDF 构建产物（均为生成物，不入库）
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# 串口抓取日志
+logs/
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 本地私有配置（含真实 WiFi 凭据，绝不入库）
+sdkconfig.defaults.local
+*.bak
+
+# 本地工程元数据
+.workbuddy/

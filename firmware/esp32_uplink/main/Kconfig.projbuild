@@ -1,0 +1,281 @@
+menu "ESP32 WiFi 连接配置"
+
+    config ESP_WIFI_SSID
+        string "WiFi SSID"
+        default "myssid"
+        help
+            要连接的 AP 名称（SSID）。
+            实际值写在工程根目录的 sdkconfig.defaults 里。
+
+    config ESP_WIFI_PASSWORD
+        string "WiFi 密码"
+        default "mypassword"
+        help
+            WPA / WPA2 / WPA3 密码。留空表示开放网络。
+
+    config WIFI_DISABLED_TEST
+        bool "关闭 WiFi（诊断用：验证 3.3V 塌陷假设）"
+        default n
+        help
+            设为 y 时跳过 esp_wifi_init / esp_wifi_start，不触发射频校准电流冲击，
+            用于验证「COM10 频繁掉线是 WiFi RF 拉垮 3.3V 轨、连带 CH340 掉线」的假设。
+            开启后上行任务会安全阻塞在等 WiFi 连上的事件位上，不会崩、不会忙等。
+            验证完毕或恢复 WiFi STA 功能时请改回 n。
+
+    config ESP_MAXIMUM_RETRY
+        int "最大重连次数（0 = 无限重连）"
+        range 0 1000
+        default 0
+        help
+            0 表示断开后无限重连（配合指数退避，默认推荐）。
+            设为 N>0 时，连续失败 N 次后停止重连，仅打印告警。
+
+    choice ESP_WIFI_SCAN_AUTH_MODE_THRESHOLD
+        prompt "可接受的最低加密等级"
+        default ESP_WIFI_AUTH_WPA2_PSK
+        help
+            低于该等级的 AP 不会被选中。
+            WPA2_PSK 是家用路由器（含电信 ChinaNet 系列）的通用安全默认值。
+            若目标是老式 WPA 或 WEP 路由器，请相应下调。
+
+        config ESP_WIFI_AUTH_OPEN
+            bool "OPEN（开放网络）"
+        config ESP_WIFI_AUTH_WPA_PSK
+            bool "WPA PSK"
+        config ESP_WIFI_AUTH_WPA2_PSK
+            bool "WPA2 PSK"
+        config ESP_WIFI_AUTH_WPA_WPA2_PSK
+            bool "WPA/WPA2 混合 PSK"
+        config ESP_WIFI_AUTH_WPA3_PSK
+            bool "WPA3 PSK"
+        config ESP_WIFI_AUTH_WPA2_WPA3_PSK
+            bool "WPA2/WPA3 混合 PSK"
+    endchoice
+
+    config ESP_WIFI_SCAN_ON_BOOT
+        bool "开机先扫描一次周围 AP 并打印"
+        default y
+        help
+            首次连接前做一次阻塞扫描，把所有可见 AP 的
+            SSID / 信道 / RSSI / 加密方式打到串口，并标出目标 SSID 是否在范围内。
+            这是排查"连不上"最直接的证据：如果目标 SSID 根本不在列表里，
+            说明它超出范围、或是 5GHz-only（ESP32 只支持 2.4GHz）。
+            扫描约耗时 2 秒。
+
+    config ESP_WIFI_STATUS_INTERVAL_S
+        int "状态打印间隔（秒）"
+        range 5 3600
+        default 30
+        help
+            连接后每隔多少秒打印一次 RSSI / 信道 / 剩余堆内存。
+
+endmenu
+
+menu "上行链路（ESP32 → STM32H743）配置"
+
+    choice UPLINK_FRAME_PORT
+        prompt "帧发送端口（接 STM32 的那一口）"
+        default UPLINK_FRAME_PORT_UART0
+        help
+            **帧**只从这里发出去，这一口上不允许出现任何日志。
+            另一口自动留给日志（见下方「日志输出去向」）。
+
+            ⚠ 2026-10-09 板上实证：STM32 的 PC7 收到的是 ESP32 **console
+              （UART0 TX = GPIO1）** 的输出，而不是 UART2（GPIO17）——
+              也就是说线实际接在开发板上标 "TX" 的那只脚上。
+              所以默认把**帧放在 UART0**，不用改线就能立刻干净。
+              若哪天把线改到 GPIO17，这里改成 UART2 即可，代码不用动。
+
+        config UPLINK_FRAME_PORT_UART0
+            bool "UART0 / GPIO1(TX) GPIO3(RX) —— 开发板上标 TX/RX 的两脚（默认）"
+        config UPLINK_FRAME_PORT_UART2
+            bool "UART2 / GPIO17(TX) GPIO16(RX)"
+    endchoice
+
+    choice UPLINK_LOG_DEST
+        prompt "日志输出去向"
+        default UPLINK_LOG_DEST_OTHER
+        help
+            ESP_LOG 的输出落点。由 uplink_uart.c 里的
+            esp_log_set_vprintf() 硬性接管，与 menuconfig 的 console 配置无关。
+
+        config UPLINK_LOG_DEST_OTHER
+            bool "帧口之外的另一个口（默认）"
+        config UPLINK_LOG_DEST_NONE
+            bool "不占用任何串口（最干净，排障时再打开）"
+        config UPLINK_LOG_DEST_UART0
+            bool "固定 UART0 / GPIO1(GPIO3)"
+        config UPLINK_LOG_DEST_UART2
+            bool "固定 UART2 / GPIO17(GPIO16)"
+        config UPLINK_LOG_DEST_SAME
+            bool "与帧口相同（**不要选**：这就是原来的混行故障）"
+    endchoice
+
+    choice UPLINK_CMD_PORT
+        prompt "命令接收端口（收 STM32 发来的 $? 命令）"
+        default UPLINK_CMD_PORT_OTHER
+        help
+            STM32 → ESP32 这个方向用哪个口的 RX。
+            响应（$!RS / $!BD）仍统一从「帧口」发回，与本选项无关。
+
+            ⚠⚠ 选「与帧口相同」之前务必想清楚：
+               帧口默认是 UART0，而 UART0 的 RX(GPIO3) 已经**被板载 CH340 的 TX
+               驱动着**（就是 USB 口那个桥）。此时再把 STM32 的 TX 接上去，
+               就是两个推挽驱动器驱动同一条线 —— 一方拉低、一方拉高会形成
+               直通电流，两边器件都受不必要的应力，且 PC 端会收到乱码。
+               只有把帧口改到 UART2、且确认该脚没有别的驱动源，才可以选它。
+
+        config UPLINK_CMD_PORT_OTHER
+            bool "帧口之外的另一个口的 RX（默认：UART2 / GPIO16）"
+        config UPLINK_CMD_PORT_SAME
+            bool "与帧口相同的 RX（**有上述驱动冲突风险**）"
+        config UPLINK_CMD_PORT_NONE
+            bool "关闭命令通道（不收任何命令）"
+    endchoice
+
+    config UPLINK_CMD_RX_GPIO
+        int "命令口 RX 引脚号（收 STM32 的 PC6）"
+        range 0 33
+        default 16
+        help
+            命令口那个 UART 的 RX 实际落在哪只脚上。换线不用改代码，改这里即可。
+
+            ⚠⚠ ESP32（经典款，不是 S3）的 **GPIO6~GPIO11 连着内部 SPI flash**：
+                GPIO6=CLK GPIO7=D0 GPIO8=D1 GPIO9=D2 GPIO10=D3 GPIO11=CMD。
+                - flash 跑 **QIO**（4 线）时，GPIO9 / GPIO10 正在传数据 ——
+                  此时把外部信号接上去会**直接干扰取指，固件起不来**。
+                - flash 跑 **DIO**（2 线）时，D2/D3 不参与通信，GPIO9 / GPIO10
+                  才是空闲的，可以当 GPIO 用。
+                本工程 sdkconfig 是 `CONFIG_ESPTOOLPY_FLASHMODE_DIO=y`，
+                所以 **GPIO9 现在能用**；哪天把 flash 改成 QIO，必须同时换脚。
+
+            ⚠ DIO 下 GPIO9 通常还是 flash 的 WP#（写保护，低有效），
+              外部把它拉低可能影响写 flash / OTA，**不影响读和运行**。
+
+            2026-10-09 板上：PC6 → GPIO16 那根线接触不良（对端轮询 200 万次
+            零跳变），改接到 GPIO9。长期建议用回 GPIO16（默认），
+            或 GPIO4 / GPIO5 / GPIO13 / GPIO14 / GPIO18 / GPIO19 / GPIO21 /
+            GPIO22 / GPIO23 / GPIO25 / GPIO26 / GPIO27 / GPIO32 / GPIO33 这类纯 GPIO。
+
+    config UPLINK_FRAME_LEADING_CRLF
+        bool "每帧前面补一个 \\r\\n（保证帧独占一行）"
+        default y
+        help
+            把上一段残留内容提前断掉，确保帧永远从行首开始。
+            典型场景是上电瞬间帧口上残留的半个 console 行——
+            没有这个前导，残留内容会和第一帧拼成一行。
+            代价只是多一个空行（对端按行解析，空行会被丢掉）。
+
+    config UPLINK_FRAME_MIRROR
+        bool "帧同时往另一口也发一份"
+        default n
+        help
+            用于两口都接了接收方、或临时用串口助手抓帧。
+            默认关闭：帧只在帧口出现，链路判据才清晰。
+
+    config UPLINK_UART_BAUD
+        int "上行串口波特率（帧口与日志口同速率）"
+        range 9600 3000000
+        default 115200
+        help
+            帧口与日志口用同一个速率。
+            先用 115200 把链路打通，确认双向都对得上之后再往上提。
+            ESP32 的 UART 时钟源是 80 MHz APB，实测到 921600 仍很稳。
+
+    config UPLINK_CITY_CODE
+        string "天气城市码"
+        default "101010100"
+        help
+            sojson 天气接口的城市代码（中国天气网的城市 ID）。
+            默认值 101010100 = 北京；开启归属地自动选城后仅作回退值。
+            常用：上海 101020100 / 广州 101280101 / 深圳 101280601
+                  杭州 101210101 / 成都 101270101 / 西安 101110101
+            改完需要重新编译。
+
+    config UPLINK_GEOIP_ENABLE
+        bool "按公网 IP 归属地自动选择天气城市"
+        default y
+        help
+            WiFi 连上后查一次公网出口 IP 的城市，用内置映射表换成 sojson 城市码，
+            让默认天气跟随设备所在城市。查询失败 / 城市不在表内则回退 UPLINK_CITY_CODE。
+            定位只到城市级；NAT / VPN 出口可能显示成别的城市。
+
+    config UPLINK_GEOIP_URL
+        string "公网 IP 归属地查询 URL"
+        default "http://ip-api.com/json/?fields=status,country,regionName,city&lang=zh-CN"
+        help
+            需返回 JSON，含字符串字段 status 与 city（zh-CN 时 city 如「广州市」）。
+            用 HTTP 是为了复用现有明文 HTTP 栈，省掉 TLS 证书包；只发公网 IP，
+            不上传位置/GPS。限流或不可达时自动回退配置城市码。
+
+    config UPLINK_GEOIP_TIMEOUT_MS
+        int "归属地查询超时（毫秒）"
+        range 1000 15000
+        default 5000
+        help
+            只在开机连上 WiFi 后请求一次；超时不能拖住 NTP / 天气主流程。
+
+    config UPLINK_TIME_INTERVAL_S
+        int "时间帧发送间隔（秒）"
+        range 1 3600
+        default 10
+        help
+            每隔多少秒给 STM32 发一次时间帧。
+            STM32 侧应有自己的 RTC 维持走时，本帧用于定期校准。
+
+    config UPLINK_WEATHER_INTERVAL_S
+        int "天气拉取间隔（秒）"
+        range 300 86400
+        default 1800
+        help
+            每隔多少秒向天气接口请求一次。默认 1800（30 分钟）。
+            免费公共接口请务必保留较大间隔，太频繁可能被限流。
+            若一次都没成功过，固件会自动缩短到 10 秒重试。
+
+    config UPLINK_WEATHER_REPUSH_S
+        int "天气重推间隔（秒，0 = 不重推）"
+        range 0 3600
+        default 60
+        help
+            把**上一次取到的天气**每隔这么多秒再推一次（不重新请求接口，
+            只是把缓存的那一帧重发）。
+
+            为什么需要它：对端 STM32 复位一次，就要干等最多
+            UPLINK_WEATHER_INTERVAL_S（30 分钟）才等到下一帧 —— 因为本任务的
+            30 分钟计时**不受对端复位影响**。重推之后最坏情况变成"本项"的秒数。
+
+            2026-10-09 现状：命令通道（$?WEA 让对端开机主动问一次）已经实现
+            并验证通过，但 **STM32 → ESP32 那根线还没接**（板上实测
+            g_cmd_tx=3 / g_cmd_rx=0），所以接线之前，重推是唯一能兑现
+            "开机快速拿到天气"的手段。接好线之后可以把本项调大或设为 0，
+            两条路径并不冲突（一个按需、一个兜底）。
+
+            代价只是多几帧 39 字节，对 115200 的带宽和接口流量都可忽略。
+
+    config UPLINK_NTP_SERVER
+        string "NTP 主服务器"
+        default "ntp.aliyun.com"
+        help
+            阿里云公共 NTP。国内访问快且稳定。
+
+    config UPLINK_NTP_SERVER_BACKUP
+        string "NTP 备用服务器"
+        default "time.pool.aliyun.com"
+        help
+            主服务器不可达时由 SNTP 自动切换。
+            注意：需要 CONFIG_LWIP_SNTP_MAX_SERVERS >= 2，
+            本工程的 sdkconfig.defaults 里已设为 2。
+
+    config UPLINK_LOOPBACK_SELFCHECK
+        bool "开机做一次帧口回环自检"
+        default n
+        help
+            开机时在**帧口**发一帧并尝试收回，用于验证该口的
+            引脚映射与波特率配置正确。
+            需要把帧口的 TX/RX 两脚短接才会成功；
+            没短接时会打印「未收到字节」提示——这**不代表** UART 有故障。
+
+            ⚠ 默认关闭：自检帧 $LB 会被 STM32 收下但不认识
+              （计入它的 g_net_bad_pkts），平时没必要污染业务链路。
+
+endmenu

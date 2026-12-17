@@ -1,0 +1,16 @@
+﻿# ESP32-D0WD-V3 / 4 MB flash —— 自定义分区表
+#
+# 为什么不用默认的 partitions_singleapp.csv：
+#   默认表里 factory 只有 1 MB，而本工程固件已 891 KB，只剩 15%，
+#   再加功能（OTA / 文件系统 / 更多上行数据）就装不下了，
+#   但芯片上实际焊的是 4 MB —— 0x110000 之后近 3 MB 一直空着没被划进任何分区。
+#
+# 本表把 factory 扩到 2 MB，其余仍按官方默认值（nvs / phy_init 偏移不变，
+# 所以已保存的 PHY 校准数据位置不受影响）。
+# 0x210000 之后约 1.94 MB 继续留空：将来要加 OTA 或 spiffs/fat 时在这里追加，
+# 不必再动 app 分区。
+#
+# Name,     Type, SubType, Offset,   Size,   Flags
+nvs,        data, nvs,     0x9000,   0x6000,
+phy_init,   data, phy,     0xf000,   0x1000,
+factory,    app,  factory, 0x10000,  2M,

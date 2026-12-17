@@ -47,6 +47,8 @@
 
 完整排针对照见 [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md)。
 
+对端 ESP32 固件源码在本仓库 [`firmware/esp32_uplink/`](firmware/esp32_uplink/)（ESP-IDF：WiFi STA / 蓝牙 SPP / NTP 时间天气 / 归属地选城 / 无线电开关 / 蓝牙收文件）；链路协议见 [`docs/ESP32_LINK_PROTOCOL.md`](docs/ESP32_LINK_PROTOCOL.md)。
+
 ---
 
 ## 软件构成
@@ -126,6 +128,7 @@ src/          固件源码（裸机）；linker/ 链接脚本（DTCM/SRAM1/SRAM2
 third_party/  第三方库（YMGUI / FatFs / 字体 / phone_shell）
 tools/        主机侧 Python 诊断/验收脚本（SWD 读写，无需重编译或复位）
 host_check/    宿主构建桩、--selftest、三套 UI 对拍脚本与 raw565 导出
+firmware/esp32_uplink/  ESP32 协处理器固件源码（ESP-IDF：WiFi / 蓝牙 SPP / NTP / 天气）
 docs/          设计 / 排针对照 / 验收文档（HEADER_PINOUT.md、hw_ref/ 等）
 ci/            固件参考哈希 + 逐字节比对闸门
 build/         构建产物（须叫 build，gitignore）

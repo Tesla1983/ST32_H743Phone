@@ -101,8 +101,6 @@ void BoardNet_HomeWeather(BoardNetHomeWeather* out)
     /* 宿主没有 ESP32：整卡走无数据空态，卡片仍显示地点空 + 等待天气。 */
     strncpy(out->cond, "等待天气", sizeof(out->cond) - 1);
     strncpy(out->temp, "--", sizeof(out->temp) - 1);
-    strncpy(out->aux, "湿度 --  PM2.5 --  AQI --", sizeof(out->aux) - 1);
-    strncpy(out->aux_narrow, "湿度 --  AQI --", sizeof(out->aux_narrow) - 1);
 }
 
 int BoardNet_WeatherCode(void)

@@ -403,3 +403,12 @@ if (!img->use_key) {
 - **踩坑**：卡片点击最初在 Clicked 用坐标判断，桌面第 2/3 页图标从 y=28 起排，点击坐标会落进同一屏幕区域 ⇒ 天气 App 被误开、自检 13 条失败。改为 Pressed 阶段锁定意图 + 限定 `home_index==0` + 拖动撤销，自检恢复 0 失败。
 - **实测**：板级 `g_net_high_x10=90`（9.0℃）、`g_net_low_x10=60`（6.0℃）、`g_net_wd_hh/mm=22:23`、`g_net_bad_pkts=0`；截图 `build/weather_card_final.png`；整卡点击 `current_app=5`（WEATHER）通过；宿主闸门 0 失败 / 13/13 两遍一致。
 - **固件**：text 1,693,388 → 1,693,924（+536 B）、data 4,504、bss 773,724；新参考哈希见 `ci/firmware_reference.sha256`。
+
+---
+
+## 十八、天气卡片重排 v3（删辅助指标）+ ESP32 固件入主仓库（2026-12-17）
+
+- **卡片**：仍为 **276×104**（位置不变）。删除湿度 / PM2.5 / AQI 整行及数据接口字段（`BoardNetHomeWeather` 的 `aux/aux_narrow`、stub 与 `uart_link.c` 格式化同步删）。新布局：城市 24px + 更新时间 18px（顶行）→ 温度 36px（title，主视觉）→ 状态 24px 与高低温 18px（底行左右）；天气图标右侧。温度/城市/状态层级 36 > 24 > 18。
+- **踩坑**：`cond[12]` 装不下「等待天气」12 字节 UTF-8 + NUL（13 字节），被截断成 `?`；扩到 `cond[16]`。宿空空态截图 `等待天气` 完整。
+- **ESP32 固件入主仓库**：`firmware/esp32_uplink/`（源码子集，约 401 KB）：`main/`（17 文件：WiFi STA / BT SPP / NTP 天气 / 归属地选城 / 上行协议）、`tools/`、`docs/`、`CMakeLists.txt`、`partitions.csv`、`sdkconfig.defaults`（占位凭据）、`README.md`、`.gitignore`（排除 build / sdkconfig / logs）。副本文档里的旧板 COM/MAC/IDF 版本/本机路径已更新为新板口径（MAC `c0:49:ef:b4:3f:bc`、IDF v6.1）。
+- **验证**：宿主闸门 0 失败 + 13/13 两遍一致；上板 `g_net_high_x10=90/low=60/temp=50/code=3/bad_pkts=0`，`g_fault=0`、`g_shell_rc=0`；截图 `build/weather_card_v3.png`；固件哈希闸门 2/2 PASS（bin `456ff086…` / elf `64671997…`）。
