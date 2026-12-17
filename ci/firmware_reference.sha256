@@ -2454,5 +2454,11 @@
 # 456ff086110d7e35571a7ee1777f36b6d18a38a72e65a3499e92917f3a674344  ymgui-h743.bin
 # 64671997de313f50c172dd8529e49f058a15268c60622d72b27463ef0172f4bd  ymgui-h743.elf
 # 【2026-12-17 v4：温度 display 字模 39px 居中，状态+高低温合并居中底行】
-f663743ece94404f7da4d3eba9e885667ecd76b77f49ebf7d42f8c7e6db60ffa  ymgui-h743.bin
-9633012229a35d5838c017236d73c120753252e378193e6ae12cc476df4a1470  ymgui-h743.elf
+# f663743ece94404f7da4d3eba9e885667ecd76b77f49ebf7d42f8c7e6db60ffa  ymgui-h743.bin
+# 9633012229a35d5838c017236d73c120753252e378193e6ae12cc476df4a1470  ymgui-h743.elf
+# 【2026-12-17 S1 主循环逐服务耗时打点（g_perf_*；不改服务顺序/逻辑）】
+# 12 槽 + 拍内忙时；text 1,693,612 → 1,694,492（+880 B）；bss +220 B；FLASH 1,699,008 B（81.02%）。
+# 验证：宿主 ci_check_host.sh 通过；上板 12 槽全计数、-no-bt 基线 IMG max 57 ms /
+# WAV 19 ms / RENDER 9 ms、loop busy 68 ms；g_ao_under_dma 增量 26（证实擦写切片致音频欠载）。
+07a3d8bb0b335c6253dbbbec0628daecc9574467c82cc39685981ca41891be71  ymgui-h743.bin
+b2200b435bb4a0f84c0b94a89c9ee09030a2199a08170f87c7e9cc0dfb4b9bea  ymgui-h743.elf

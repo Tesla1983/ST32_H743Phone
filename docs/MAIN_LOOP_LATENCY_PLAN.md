@@ -1,6 +1,6 @@
 # 主循环延迟打点与并发压力测试方案（2026-12-17）
 
-> 状态：**方案 + 测试脚本已出，固件打点尚未实现。** 先评审本方案与脚本，确认后按 §6 实施。
+> 状态：**S1 打点已实施并上板；S2 开销对比与 S3 `--no-bt` 基线已测（结果见 §8）。** 下一步 S4（接 ESP32 四重并发）与按数据决定的缓解。
 > 目标：回答两个问题 ——（1）主循环每个服务各占多少时间？（2）音乐播放、图库导入、触摸、
 > 蓝牙收文件同时进行时，音频会不会欠载、UI 会不会卡死、文件是否正确？
 
@@ -69,10 +69,10 @@ enum {
     PERF_SVC_RENDER, PERF_SVC_WAV, PERF_SVC_REC, PERF_SVC_IMG, PERF_SVC_IMG_MK,
     PERF_SVC_QSPI_PROV, PERF_SVC_PWM
 };
-extern volatile uint32_t g_perf_cyc_max[PERF_SVC_N];   /* 该槽最长一次（DWT 周期） */
-extern volatile uint32_t g_perf_ms_max[PERF_SVC_N];    /* 同上的毫秒值（只在新 max 时算） */
-extern volatile uint32_t g_perf_calls[PERF_SVC_N];     /* 调用次数 */
-extern volatile uint32_t g_perf_over2ms[PERF_SVC_N];   /* 单次 > 2 ms 的次数 */
+extern volatile uint32_t g_perf_svc_cyc_max[PERF_SVC_N];   /* 该槽最长一次（DWT 周期） */
+extern volatile uint32_t g_perf_svc_ms_max[PERF_SVC_N];    /* 同上的毫秒值（只在新 max 时算） */
+extern volatile uint32_t g_perf_svc_calls[PERF_SVC_N];     /* 调用次数 */
+extern volatile uint32_t g_perf_svc_over2ms[PERF_SVC_N];   /* 单次 > 2 ms 的次数 */
 extern volatile uint32_t g_perf_loop_cyc_max;          /* 拍内忙时（不含 delay）最长 */
 extern volatile uint32_t g_perf_loop_ms_max;
 extern volatile uint32_t g_perf_loop_over16;           /* 拍内忙时 > 16 ms 的拍数 */
@@ -90,17 +90,17 @@ extern volatile uint32_t g_perf_reset;                 /* 写 1 → 下一拍清
 #define PERF_T1(slot)             do { \
     if (g_perf_enable) { \
         uint32_t _c = DWT->CYCCNT - _perf_t0; \
-        if (_c > g_perf_cyc_max[(slot)]) { \
-            g_perf_cyc_max[(slot)] = _c; \
-            g_perf_ms_max[(slot)]  = _c / s_perf_cyc_per_ms; \
+        if (_c > g_perf_svc_cyc_max[(slot)]) { \
+            g_perf_svc_cyc_max[(slot)] = _c; \
+            g_perf_svc_ms_max[(slot)]  = _c / s_perf_cyc_per_ms; \
         } \
-        g_perf_calls[(slot)]++; \
-        if (_c > s_perf_over_cyc) g_perf_over2ms[(slot)]++; \
+        g_perf_svc_calls[(slot)]++; \
+        if (_c > s_perf_over2_cyc) g_perf_svc_over2ms[(slot)]++; \
     } \
 } while (0)
 ```
 
-- 慢路径统计：`s_perf_over_cyc = (g_dwt_hz / 1000u) * 2u`（2 ms 阈值）；
+- 慢路径统计：`s_perf_over2_cyc = (g_dwt_hz / 1000u) * 2u`（2 ms 阈值）；
 - 拍内忙时：在 `spent_ms = (DWT->CYCCNT - now) / ...` 处同时算 `busy_cyc = DWT->CYCCNT - now`，
   比较 `g_perf_loop_cyc_max`、`>16ms` 计数 `g_perf_loop_over16`；
 - 开销：每槽一次 CYCCNT 读取 + 比较/计数（无除法，除非刷新 max）；13 个槽位合计远低于 1 ms/拍；
@@ -110,7 +110,7 @@ extern volatile uint32_t g_perf_reset;                 /* 写 1 → 下一拍清
 
 ## 3. 采样与读数
 
-- **SWD 直读**：`bench.rd("g_perf_ms_max", 12)` 等；脚本 `tools/loop_concurrency_check.py`
+- **SWD 直读**：`bench.rd("g_perf_svc_ms_max", 12)` 等；脚本 `tools/loop_concurrency_check.py`
   已按上表槽位顺序列名并打印表格（打点未实现时自动跳过该表，仅用既有诊断）。
 - **清零**：写 `g_perf_reset=1`；`g_tick_ms_max` / `g_img_*` / `g_ao_under_dma` /
   `g_wav_underrun` 仍可单独写 0 清。
@@ -192,3 +192,46 @@ python tools/loop_concurrency_check.py --keep-gallery   # 不清空图库（计�
 2. 备选：空闲时**预擦除**目标数据扇区（利用无音频的间隙），导入时只写；仍受"擦除时 XIP 停摆"影响，但可避开音频窗口。
 3. 备选：加大音频 DMA 缓冲（2048→更大）——以 RAM 预算和 `audio_out.c` 复杂度换时间，不作为首选。
 4. 不全盘推迟：手写"暂停音频 50 ms 再继续"会引入可闻断音，除非前面方案不可行。
+
+---
+
+## 8. 上板结果（2026-12-17，S1–S3）
+
+**固件**：`src/main.c` 加 `g_perf_*` 全局/宏/清零钩子/13 处调用点包裹 + 拍内忙时统计（不改服务顺序与逻辑）；`text 1,693,612 → 1,694,492（+880 B）`、`bss 773,924（+220 B）`、FLASH `1,699,008 B（81.02%）`；bin `07a3d8bb…` / elf `b2200b43…`，闸门 2/2 PASS。
+
+### 8.1 S2 槽位确认 + 开销（空闲，g_perf_enable=1）
+
+- 12 槽位调用数全部在涨（1.5 s 窗口 134 次），避免 `-fdata-sections/--gc-sections` 把数组裁掉或漏包裹；
+- 空闲 12 槽 `max_ms` 全为 **0（<1 ms）**：TOUCH/UART/RNG/SPI/BT/IMG/IMG_MK/QSPI_PROV/PWM ≤270 cycles；RENDER/WAV 略高但在 1 ms 内；
+- 开销对比（同一负载强制重绘，各 25 次中位值）：
+  - `enable=1`：903 / 875 cycles；`enable=0`：874 / 881 cycles ⇒ **差异在噪声内**（渲染本身 ~880 cycles 的空间时间）；
+  - 静态估算：每拍 13 次 CYCCNT 读 + 比较/计数约 300~400 cycles ≈ 0.75~1 µs / 16 ms ⇒ 远低于 1%。
+
+### 8.2 S3 `loop_concurrency_check.py --no-bt` 基线（192×128 BMP + 音乐 + 触摸）
+
+| 槽位 | calls | max_ms | >2ms |
+|---|---:|---:|---:|
+| TOUCH | 699 | 0 | 0 |
+| UART | 699 | 0 | 0 |
+| RNG | 699 | 0 | 0 |
+| SPI | 699 | 0 | 0 |
+| BT | 699 | 0 | 0 |
+| RENDER | 699 | **9** | 6 |
+| WAV | 699 | **19** | 9 |
+| REC | 699 | 0 | 0 |
+| IMG | 699 | **57** | 13 |
+| IMG_MK | 699 | 0 | 0 |
+| QSPI_PROV | 699 | 0 | 0 |
+| PWM | 699 | 0 | 0 |
+
+- 拍内忙时 max **68 ms**、>16 ms 拍数 **14**；`g_tick_ms_max=69`、`g_tick_ms_over20=14`；
+- 手动 BMP 导入正常：`rc=0`、`out_bytes=49152`、14 片、图库 0→1；触摸滑动 `home_index 0→1`、`busy_ticks/refr=13/13`；`g_fault=0`、`g_shell_rc=0`；
+- ❌ **音频欠载（预期中的关键问题被证实）**：`g_ao_under_dma` 增量 **26**、`g_ao_underrun` 增量 **26**（`g_wav_underrun=0`）；与 `IMG max=57 ms` 的擦写切片吻合 ⇒ **播放期间做 QSPI 扇区擦写会打断音频补数**；
+- RENDER 9 ms / WAV 19 ms 也出现在导入窗口内 —— 分别是全屏重绘与 TF 读被 57 ms 擦写切片放大的单拍排队，不是各自独立慢路径（热路径 TOUCH/UART/RNG/SPI/BT/PWM 全为 0）。
+
+### 8.3 结论与下一步（按 §7 先测后改）
+
+- 热路径（TOUCH/UART/RNG/SPI/BT/PWM）单拍全部 **< 1 ms**，无需改动；
+- 唯一需要治理的是 **播放/录音活跃期的 QSPI 擦写切片**：播放时导入会 26 次欠载；
+- 建议按 §7.1 实施：音频活跃时把 >10 ms 的扇区擦写**延后**（导入状态机在无擦写请求时继续做读/转码小步；擦写等静音/暂停/导出结束再做），复测到 `g_ao_under_dma` 增量 0；
+- S4（接 ESP32 四重并发）与 S5（缓解后回归）待下一轮。

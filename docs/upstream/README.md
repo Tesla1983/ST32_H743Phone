@@ -436,3 +436,11 @@ if (!img->use_key) {
   - 硬 PASS：手动导入 rc=0/字节对/分片>=4/图库+1；蓝牙 done+1/rc=0/字节对/imp_final=0/最终 +2；`g_ao_under_dma`、`g_wav_underrun` 增量 0；`home_index` 变化；`g_fault=0`、`g_shell_rc=0`；
   - 固件未打点时自动跳过 `g_perf_*` 表，仍可用既有诊断跑通；支持 `--no-bt/--no-music/--no-touch/--keep-gallery/--w/--h` 等。
 - 状态：**方案与脚本已出，固件打点尚未实施**（按方案 §6 待评审后做 S1）。
+
+---
+
+## 二十一、主循环延迟打点实施 + `--no-bt` 基线（2026-12-17）
+
+- 按 `docs/MAIN_LOOP_LATENCY_PLAN.md` §6 实施 S1：`src/main.c` 新增 `g_perf_svc_{cyc_max,ms_max,calls,over2ms}[12]`、`g_perf_loop_{cyc_max,ms_max,over16}`、`g_perf_enable/g_perf_reset`（普通 `.bss`）；主循环顶部清零钩子；13 处服务调用点用 `PERF_T0/PERF_T1` 包裹（不改顺序/逻辑）；拍内忙时在进入 `delay_ms` 前用同一 `busy_cyc` 统计并复用为 `spent_ms`。text +880 B / bss +220 B，FLASH 1,699,008 B（81.02%）；bin `07a3d8bb…` / elf `b2200b43…`，闸门 2/2 PASS。
+- **开销（S2）**：12 槽位调用数均正常增长；空闲槽 `max_ms` 全 0（<1 ms）；`g_perf_enable=1/0` 强制重绘 25 次对比 `g_refr_cyc` 中位 903/875 vs 874/881 cycles（噪声内）；静态估算约 300~400 cycles/拍，≪1%。
+- **`--no-bt` 基线（S3，192×128 BMP + 音乐 + 触摸）**：热路径 6 槽 `max_ms=0`；**IMG max 57 ms（>2ms 13 次）、WAV 19 ms（9 次）、RENDER 9 ms（6 次）**；`loop busy max 68 ms`、`over16=14`；`g_tick_ms_max=69`；导入/触摸/健康全部 PASS；❌ **`g_ao_under_dma`/`g_ao_underrun` 各增量 26** —— 证实「播放期间 QSPI 扇区擦写切片打断音频补数」，待按方案 §7.1 延迟擦写后复测归零。

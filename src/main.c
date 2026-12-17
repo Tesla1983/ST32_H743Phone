@@ -117,6 +117,39 @@ volatile uint32_t g_tick_ms    = 0;           /* 上一拍实测经过的毫秒�
  * 【判据】正常情况下应 ≈16~20 ms（主循环未被阻塞）；数值越大 = 被 I2C/渲染阻塞得越久。 */
 volatile uint32_t g_tick_ms_max = 0;          /* 开机以来单拍最长耗时（ms）；SWD 写 0 可清零 */
 volatile uint32_t g_tick_ms_over20 = 0;       /* 单拍 > 20 ms 的拍数（正常 0）*/
+/* ★ 2026-12-17 主循环逐服务耗时打点（S1；口径见 docs/MAIN_LOOP_LATENCY_PLAN.md）
+ * 服务耗时：调用前/后各读一次 DWT->CYCCNT，差值 = 该调用墙钟耗时（含 ISR 抢占）。
+ * g_perf_loop_ms_max：一拍顶部到进入末尾 delay_ms 之前的忙时（不含补足等待）。
+ * 放普通 .bss（❌ 不要放 .bss_img：NOLOAD 区暖复位不清零）。
+ * 清零：写 g_perf_reset=1 → 下一拍清空全部并自清 0；g_perf_enable=0 关闭统计。 */
+#define PERF_SVC_N 12
+enum {
+    PERF_SVC_TOUCH = 0, PERF_SVC_UART, PERF_SVC_RNG, PERF_SVC_SPI, PERF_SVC_BT,
+    PERF_SVC_RENDER, PERF_SVC_WAV, PERF_SVC_REC, PERF_SVC_IMG, PERF_SVC_IMG_MK,
+    PERF_SVC_QSPI_PROV, PERF_SVC_PWM
+};
+volatile uint32_t g_perf_svc_cyc_max[PERF_SVC_N];   /* 该槽单次最长（DWT 周期） */
+volatile uint32_t g_perf_svc_ms_max[PERF_SVC_N];    /* 同上毫秒值（仅刷新 max 时换算） */
+volatile uint32_t g_perf_svc_calls[PERF_SVC_N];     /* 调用次数 */
+volatile uint32_t g_perf_svc_over2ms[PERF_SVC_N];   /* 单次 > 2 ms 的次数 */
+volatile uint32_t g_perf_loop_cyc_max = 0;          /* 拍内忙时最长（周期） */
+volatile uint32_t g_perf_loop_ms_max  = 0;          /* 拍内忙时最长（ms） */
+volatile uint32_t g_perf_loop_over16  = 0;          /* 拍内忙时 > 16 ms 的拍数 */
+volatile uint32_t g_perf_enable       = 1;          /* 1=统计（默认）；0=关闭统计（对比开销） */
+volatile uint32_t g_perf_reset        = 0;          /* 写 1 → 下一拍清空全部并自清 0 */
+
+#define PERF_T0()   uint32_t _perf_t0 = DWT->CYCCNT
+#define PERF_T1(slot) do { \
+    if (g_perf_enable != 0u) { \
+        uint32_t _pc = DWT->CYCCNT - _perf_t0; \
+        if (_pc > g_perf_svc_cyc_max[(slot)]) { \
+            g_perf_svc_cyc_max[(slot)] = _pc; \
+            g_perf_svc_ms_max[(slot)]  = _pc / s_perf_cyc_per_ms; \
+        } \
+        g_perf_svc_calls[(slot)]++; \
+        if (_pc > s_perf_over2_cyc) { g_perf_svc_over2ms[(slot)]++; } \
+    } \
+} while (0)
 /* P1-1 分片化并发留证：图库导入（g_img_busy=1）期间主循环/渲染仍在推进的拍数。
  * 老实现导入是阻塞的：这两个计数不会增长；分片后应随拍数明显增长。 */
 volatile uint32_t g_img_busy_ticks = 0;       /* g_img_busy=1 期间主循环跑过的拍数 */
@@ -896,6 +929,11 @@ int main(void)
     uint32_t spent_ms;
     uint32_t rest_ms;
 
+    /* 打点换算常量（S1）：每 ms 周期数、2 ms / 16 ms 阈值（单位：DWT 周期） */
+    const uint32_t s_perf_cyc_per_ms = g_dwt_hz / 1000u;
+    const uint32_t s_perf_over2_cyc  = s_perf_cyc_per_ms * 2u;
+    const uint32_t s_perf_over16_cyc = s_perf_cyc_per_ms * 16u;
+
     /* LED 心跳状态：与帧节拍解耦，避免帧率变化被误读成主循环异常 */
     uint32_t s_led_last_cyc = DWT->CYCCNT;
     int      s_led_on       = 0;
@@ -909,6 +947,22 @@ int main(void)
         uint32_t dt  = now - last_cyc;
         uint32_t ms  = dt / (g_dwt_hz / 1000u);
         last_cyc = now;
+
+        /* 打点清零钩子：写 g_perf_reset=1 → 本拍顶部清空全部计数并自清 0 */
+        if (g_perf_reset != 0u)
+        {
+            g_perf_reset = 0u;
+            for (uint32_t i = 0; i < (uint32_t)PERF_SVC_N; ++i)
+            {
+                g_perf_svc_cyc_max[i] = 0u;
+                g_perf_svc_ms_max[i]  = 0u;
+                g_perf_svc_calls[i]   = 0u;
+                g_perf_svc_over2ms[i] = 0u;
+            }
+            g_perf_loop_cyc_max = 0u;
+            g_perf_loop_ms_max  = 0u;
+            g_perf_loop_over16  = 0u;
+        }
 
         if (ms == 0u)
         {
@@ -932,7 +986,7 @@ int main(void)
          * 图库导入已分片（P1-1）：img_store_poll 每个切片返回前都会 qspi_enter_mmap()，
          * 主循环跑在切片之间时 XIP 始终可读 ⇒ 导入期间触摸照常处理（并发写由 busy 拒绝）。
          * ⚠ 以后改 img_store 状态机务必保持"每拍返回前恢复映射"这条硬规矩。 */
-        touch_port_poll();
+        { PERF_T0(); touch_port_poll(); PERF_T1(PERF_SVC_TOUCH); }
         g_mark_poll = g_loop_count;
 
         /* ★ I2C 现场重定时（排障钩子，SWD 写 g_es_i2c_req=1 触发一次）。
@@ -958,40 +1012,41 @@ int main(void)
          * ⚠ 与恢复出厂设置同样的位置理由：擦写扇区要几十~几百 ms，期间不重绘，
          *   但必须保证同一拍里不会往屏上推半帧。放在渲染之前正好满足。
          *   非灌库构建里这个函数是空的（g_prov_enabled = 0）。 */
-        qspi_provision_poll();
+        { PERF_T0(); qspi_provision_poll(); PERF_T1(PERF_SVC_QSPI_PROV); }
 
         /* 图库导入 / XIP 探针（写 g_img_test 触发，跑完自动清 0）。
          * 位置理由同上：它会擦写 W25Q128 的扇区（每个约 45 ms），期间 XIP 不可读，
          * 必须保证同一拍里不往屏上推内容。见 src/img_store.h 顶部。 */
-        img_store_poll();
+        { PERF_T0(); img_store_poll(); PERF_T1(PERF_SVC_IMG); }
 
         /* 写文件夹具：把 PC 侧的测试图分片送进 TF 卡（见 img_store.h 的 g_img_mk）。
          * 它不碰 QSPI，所以不必放在渲染之前 —— 但挨着放便于一眼看清顺序。 */
-        img_store_mk_poll();
+        { PERF_T0(); img_store_mk_poll(); PERF_T1(PERF_SVC_IMG_MK); }
 
         /* ESP32 上行链路：把 ISR 收进环形缓冲的字节抽出来组帧、校验、解析。
          * 不碰 QSPI、不碰屏幕，放哪都行；挨着放只是为了让顺序一眼看清。 */
         uptime_ms += ms;
-        uart_link_poll(uptime_ms);
+        { PERF_T0(); uart_link_poll(uptime_ms); PERF_T1(PERF_SVC_UART); }
 
         /* 认证 RNG 源：轮询 USART1 命令（$?RND,<n> / $?PING），回送真随机。
          * 不碰 vendor usart.c / printf 通道；命令分发只在收到完整行时触发。 */
-        rng_service_poll();
+        { PERF_T0(); rng_service_poll(); PERF_T1(PERF_SVC_RNG); }
 
         /* SPI 业务链路：每 ~5 ms 一次 64 字节全双工事务（内部节流）。
          * 主发命令、从回数据，下行字节喂给 uart_link_feed 走同一套解析。
          * 轮询 @≥1.5 MHz 只有几十微秒，不影响 60 Hz 帧节拍。 */
-        spi_link_poll(uptime_ms);
+        { PERF_T0(); spi_link_poll(uptime_ms); PERF_T1(PERF_SVC_SPI); }
 
         /* 蓝牙文件接收会话（P4，见 src/bt_recv.h）：
          * 按序号拉块 → 校验 CRC → 写 TF → 收尾导入图库。
          * ⚠ 必须排在 uart_link_poll / spi_link_poll **之后** ——
          *   它读的是本拍刚解析出来的 $!BD 收齐标志与 $!RS,BTF / $BT 状态帧。 */
-        bt_recv_poll(uptime_ms);
+        { PERF_T0(); bt_recv_poll(uptime_ms); PERF_T1(PERF_SVC_BT); }
 
         /* 图库导入分片后主循环每拍都照常渲染（切片之间 XIP 已恢复映射，见 img_store.h）。 */
         if (g_ctx_rc == 1)
         {
+            PERF_T0();
             uint32_t c0 = DWT->CYCCNT;
             if (g_img_busy != 0u) { g_img_busy_refr++; }
             if (g_shell_rc == 0)
@@ -1015,6 +1070,7 @@ int main(void)
                 YMGUI_Refresh(s_ctx);
             }
             g_refr_cyc = DWT->CYCCNT - c0;
+            PERF_T1(PERF_SVC_RENDER);
         }
         g_mark_refr = g_loop_count;
 
@@ -1149,13 +1205,13 @@ int main(void)
 
         /* 音乐播放：驱动 I2S 的 DMA 补数（从 TF 卡读下一段）+ 播完自动收尾。
          * ⚠ 必须每拍调：半缓冲只有 42 ms，漏一拍以上就会听到卡顿。 */
-        wav_play_tick();
+        { PERF_T0(); wav_play_tick(); PERF_T1(PERF_SVC_WAV); }
 
         /* 录音引擎（补丁18）：每拍取 DMA 采集的数据并写卡 + 消费 g_rec_test 排障钩子。
          * ⚠ 必须每拍调：采集环只有 84 ms，漏拍就会 g_cap_lost 增长（丢样本）。
          * 与 wav_play_tick 不冲突 —— 两者由 audio_out_capture_start() 统一仲裁
          * （I2S2 主发/主收二选一），同一时刻只有一个在真正占用 SPI2。 */
-        (void)audio_rec_poll();
+        { PERF_T0(); (void)audio_rec_poll(); PERF_T1(PERF_SVC_REC); }
 
         /* 亮度 → 背光 PWM 桥（步骤 2a 硬件版）。
          *
@@ -1171,6 +1227,7 @@ int main(void)
          *
          * mode != 2 时强制关 PWM（保证退到软件叠加或完全不调暗时背光是常亮，
          * 不会出现"两条路各调一半"的状态）。 */
+        PERF_T0();
         if (g_dim_mode == 2u)
         {
             uint32_t v = (uint32_t)PhoneHost_GetBrightness();
@@ -1184,6 +1241,7 @@ int main(void)
             g_bl_pwm_mode = 0u;              /* 交回 GPIO 常亮 */
         }
         bl_pwm_tick();
+        PERF_T1(PERF_SVC_PWM);
 
         /* A1 测量钩子：整屏 flush 净耗时（与 flush_cb 同一写路径，DWT 计时） */
         if (g_flush_measure != 0u)
@@ -1224,7 +1282,19 @@ int main(void)
          * （Inject_Tick(ms)），所以动画速度不会因为帧率变化而变快或变慢。 */
         if (g_img_busy != 0u) { g_img_busy_ticks++; }
 
-        spent_ms = (DWT->CYCCNT - now) / (g_dwt_hz / 1000u);
+        {
+            uint32_t busy_cyc = DWT->CYCCNT - now;   /* 本拍忙时（不含末尾补足等待） */
+            if (g_perf_enable != 0u)
+            {
+                if (busy_cyc > g_perf_loop_cyc_max)
+                {
+                    g_perf_loop_cyc_max = busy_cyc;
+                    g_perf_loop_ms_max  = busy_cyc / s_perf_cyc_per_ms;
+                }
+                if (busy_cyc > s_perf_over16_cyc) { g_perf_loop_over16++; }
+            }
+            spent_ms = busy_cyc / s_perf_cyc_per_ms;
+        }
         rest_ms  = (spent_ms < FRAME_TARGET_MS) ? (FRAME_TARGET_MS - spent_ms) : 1u;
         delay_ms((uint16_t)rest_ms);
 
