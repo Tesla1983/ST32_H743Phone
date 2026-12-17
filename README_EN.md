@@ -39,7 +39,7 @@ Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`
 
 | STM32 | Alternate | To ESP32 | Notes |
 | --- | --- | --- | --- |
-| PE1 / PE0 | UART8_TX / UART8_RX | GPIO22 / GPIO1 | Control/uplink (fallback channel), 921600 8N1, no flow control; moved from PB9/PB8 on 2026-12-17 (PB9 now dedicated to ES8311 LRCK) |
+| PE1 / PE0 | UART8_TX / UART8_RX | GPIO22 / GPIO1 (labeled TX/TX0, U0TXD) | Control/uplink (fallback channel), 921600 8N1, no flow control; moved from PB9/PB8 on 2026-12-17 (PB9 now dedicated to ES8311 LRCK) |
 | PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | GPIO18 / GPIO23 / GPIO19 | Bulk data, STM32 master / ESP32 slave (SCK / MOSI / MISO) |
 | PC5 | GPIO (software CS) | GPIO4 | Chip select (CS), software-controlled |
 | PC0 | GPIO (input) | GPIO21 (READY) | ESP32 ready indicator |

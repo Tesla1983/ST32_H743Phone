@@ -39,7 +39,7 @@
 
 | STM32 | 复用 | 接 ESP32 | 说明 |
 | --- | --- | --- | --- |
-| PE1 / PE0 | UART8_TX / UART8_RX | GPIO22 / GPIO1 | 控制 / 上行链路（回退通道），921600 8N1，无流控；2026-12-17 由 PB9/PB8 迁来（PB9 专归 ES8311 LRCK） |
+| PE1 / PE0 | UART8_TX / UART8_RX | GPIO22 / GPIO1（板标 TX/TX0，U0TXD） | 控制 / 上行链路（回退通道），921600 8N1，无流控；2026-12-17 由 PB9/PB8 迁来（PB9 专归 ES8311 LRCK） |
 | PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | GPIO18 / GPIO23 / GPIO19 | 批量数据，STM32 主 / ESP32 从（SCK / MOSI / MISO） |
 | PC5 | GPIO（软件 CS） | GPIO4 | 片选 CS，软件控制 |
 | PC0 | GPIO（输入） | GPIO21（READY） | ESP32 就绪指示 |
