@@ -1,0 +1,194 @@
+# 主循环延迟打点与并发压力测试方案（2026-12-17）
+
+> 状态：**方案 + 测试脚本已出，固件打点尚未实现。** 先评审本方案与脚本，确认后按 §6 实施。
+> 目标：回答两个问题 ——（1）主循环每个服务各占多少时间？（2）音乐播放、图库导入、触摸、
+> 蓝牙收文件同时进行时，音频会不会欠载、UI 会不会卡死、文件是否正确？
+
+---
+
+## 1. 现状口径（为什么不能拿 g_tick_ms_* 当服务耗时）
+
+`src/main.c` 已有两个量：
+
+| 变量 | 定义 | 读数特征 |
+|---|---|---|
+| `g_tick_ms_max` | 相邻两拍顶部的 DWT 间隔（`last_cyc` → `now`） | **含上一拍末尾的 `delay_ms(rest_ms)`**；空载也约 16 ms（`FRAME_TARGET_MS`），不是"阻塞了多久" |
+| `g_tick_ms_over20` | 间隔 > 20 ms 的拍数 | 只能看"掉帧"，看不出是哪个服务造成 |
+
+`img_store_poll` 分片实测：单切片最长 48~57 ms（`g_img_slice_ms_max`）、同期 `g_tick_ms_max` 50~58 ms ——
+说明 16 ms 节拍被该切片本身撑破。**但仅凭这个数字，无法判断音频/蓝牙/触摸各自被拖慢多少，
+也无法确认音频 DMA 是否欠载。** 因此需要分服务计时。
+
+音频硬约束（同在一个主循环，漏拍即代价）：
+- `wav_play_tick()`：DMA 半缓冲 2048 帧 ≈ **42 ms**（`wav_play.h`）；漏拍即停声/卡顿；
+- `audio_rec_poll()`：采集环 **84 ms**（main.c 注释）；漏拍即 `g_cap_lost` 增长。
+
+---
+
+## 2. 打点模型
+
+### 2.1 两个独立口径
+
+| 口径 | 定义 | 用途 |
+|---|---|---|
+| **服务耗时** `svc` | 调用前/后各读一次 `DWT->CYCCNT`，差值 = 该调用所见墙钟时间 | 找"谁慢" |
+| **拍内忙时** `loop busy` | 本拍顶部 `now` 到进入末尾 `delay_ms` 之前（**不含补足延时的等待**） | 看每拍真实占用；与 16 ms 预算对比 |
+
+> 口径说明：`CYCCNT` 在中断期间照走，所以服务耗时 = 主循环视角墙钟（含被 ISR 抢占的周期）。
+> 这正符合"对音频/UI 有没有影响"的关注点；不做纯 CPU 时间校正。
+> 现有 `g_tick_ms_max` / `g_tick_ms_over20` **保留不动**（帧间隔视角）。
+
+### 2.2 服务槽位（固定顺序，脚本/文档共用）
+
+| # | 枚举 | 调用点（`src/main.c`） | 正常期望 |
+|---|---|---|---|
+| 0 | `PERF_SVC_TOUCH` | `touch_port_poll()` | 每拍 |
+| 1 | `PERF_SVC_UART` | `uart_link_poll(uptime_ms)` | 每拍 |
+| 2 | `PERF_SVC_RNG` | `rng_service_poll()` | 每拍 |
+| 3 | `PERF_SVC_SPI` | `spi_link_poll(uptime_ms)` | 每拍 |
+| 4 | `PERF_SVC_BT` | `bt_recv_poll(uptime_ms)` | 每拍 |
+| 5 | `PERF_SVC_RENDER` | `PhoneShell_BoardTick(ms)` 或回退分支 `YMGUI_Refresh(s_ctx)` | 每拍 |
+| 6 | `PERF_SVC_WAV` | `wav_play_tick()` | 每拍 |
+| 7 | `PERF_SVC_REC` | `audio_rec_poll()` | 每拍 |
+| 8 | `PERF_SVC_IMG` | `img_store_poll()` | 每拍（导入时才是长切片） |
+| 9 | `PERF_SVC_IMG_MK` | `img_store_mk_poll()` | 每拍（仅测试夹具用） |
+| 10 | `PERF_SVC_QSPI_PROV` | `qspi_provision_poll()` | 每拍（未灌库构建为空） |
+| 11 | `PERF_SVC_PWM` | 亮度计算 + `bl_pwm_tick()` | 每拍 |
+
+不纳入槽位（属于一次性测试钩子，但会计入 `loop busy`）：
+`fatfs_bench_poll`、`sd_bench_poll`、`run_dma_bench`、`audio_test_poll`、`run_render_micro`、
+`run_xip_micro`、`audio_rec_scan_poll`、`g_flush_measure`/`g_fmc_timing_sweep`/`g_gram_recheck` 等。
+（它们仅由 SWD/脚本触发，正常运行时为零；需要时后续再给一槽。）
+
+### 2.3 全局 ABI（`src/main.c`，普通 `.bss`，~224 B）
+
+```c
+#define PERF_SVC_N 12
+enum {
+    PERF_SVC_TOUCH = 0, PERF_SVC_UART, PERF_SVC_RNG, PERF_SVC_SPI, PERF_SVC_BT,
+    PERF_SVC_RENDER, PERF_SVC_WAV, PERF_SVC_REC, PERF_SVC_IMG, PERF_SVC_IMG_MK,
+    PERF_SVC_QSPI_PROV, PERF_SVC_PWM
+};
+extern volatile uint32_t g_perf_cyc_max[PERF_SVC_N];   /* 该槽最长一次（DWT 周期） */
+extern volatile uint32_t g_perf_ms_max[PERF_SVC_N];    /* 同上的毫秒值（只在新 max 时算） */
+extern volatile uint32_t g_perf_calls[PERF_SVC_N];     /* 调用次数 */
+extern volatile uint32_t g_perf_over2ms[PERF_SVC_N];   /* 单次 > 2 ms 的次数 */
+extern volatile uint32_t g_perf_loop_cyc_max;          /* 拍内忙时（不含 delay）最长 */
+extern volatile uint32_t g_perf_loop_ms_max;
+extern volatile uint32_t g_perf_loop_over16;           /* 拍内忙时 > 16 ms 的拍数 */
+extern volatile uint32_t g_perf_enable;                /* 默认 1；写 0 关闭打点（对比开销） */
+extern volatile uint32_t g_perf_reset;                 /* 写 1 → 下一拍清空全部并自清 0 */
+```
+
+- 放普通 `.bss`（**不要放 `.bss_img`**：NOLOAD 区暖复位不清零）；
+- 复位逻辑放在主循环顶部（`now` 之后）：检测 `g_perf_reset`，清零所有计数后清 `g_perf_reset=0`；
+- `s_perf_cyc_per_ms = g_dwt_hz / 1000u` 在主循环前算一次，避免每次除；新 max 时才做除法写 `_ms_max`；
+- 宏（实现参考）：
+
+```c
+#define PERF_T0()                 uint32_t _perf_t0 = DWT->CYCCNT
+#define PERF_T1(slot)             do { \
+    if (g_perf_enable) { \
+        uint32_t _c = DWT->CYCCNT - _perf_t0; \
+        if (_c > g_perf_cyc_max[(slot)]) { \
+            g_perf_cyc_max[(slot)] = _c; \
+            g_perf_ms_max[(slot)]  = _c / s_perf_cyc_per_ms; \
+        } \
+        g_perf_calls[(slot)]++; \
+        if (_c > s_perf_over_cyc) g_perf_over2ms[(slot)]++; \
+    } \
+} while (0)
+```
+
+- 慢路径统计：`s_perf_over_cyc = (g_dwt_hz / 1000u) * 2u`（2 ms 阈值）；
+- 拍内忙时：在 `spent_ms = (DWT->CYCCNT - now) / ...` 处同时算 `busy_cyc = DWT->CYCCNT - now`，
+  比较 `g_perf_loop_cyc_max`、`>16ms` 计数 `g_perf_loop_over16`；
+- 开销：每槽一次 CYCCNT 读取 + 比较/计数（无除法，除非刷新 max）；13 个槽位合计远低于 1 ms/拍；
+  实施后用 `g_perf_enable=0/1` 对比 `g_refr_cyc` 与 `g_tick_ms_max` 验证开销 < 1%。
+
+---
+
+## 3. 采样与读数
+
+- **SWD 直读**：`bench.rd("g_perf_ms_max", 12)` 等；脚本 `tools/loop_concurrency_check.py`
+  已按上表槽位顺序列名并打印表格（打点未实现时自动跳过该表，仅用既有诊断）。
+- **清零**：写 `g_perf_reset=1`；`g_tick_ms_max` / `g_img_*` / `g_ao_under_dma` /
+  `g_wav_underrun` 仍可单独写 0 清。
+- 读数组用一次连续批量读（`b32 base N`），避免逐符号读导致内核短暂停机影响测量。
+
+---
+
+## 4. 验收指标（首轮基线后确认阈值）
+
+### 4.1 服务级（正常负载 / 并发负载各测一轮）
+
+| 类别 | 槽位 | 目标 | 判定 |
+|---|---|---|---|
+| 在线热路径 | TOUCH / UART / RNG / SPI / BT / PWM | 单次 ≤ 1 ms（首轮看实际） | `over2ms` 应为 0（不满足先看基线再谈优化） |
+| 渲染 | RENDER | 平时 / 满负载 ≤ 16 ms 目标；看 `g_refr_cyc` 同口径 | 只记录，掉帧用 `g_tick_ms_over20` |
+| 音频 | WAV / REC | 单次 ≤ 5 ms | 超过需看是否与擦写/读卡争用 |
+| 导入 | IMG | 非擦写切片应 ≤ 10 ms；擦写切片（约 45 ms）单列 | 用 `g_img_slice_ms_max` 交叉核对 |
+
+> `g_perf_over2ms` 是统一 2 ms 阈值计数，RENDER/WAV/IMG 会天然出现非零，**不按 0 门禁**；门禁只看热路径六项。
+
+### 4.2 并发场景（`tools/loop_concurrency_check.py`）
+
+场景：**音乐播放 + BMP 图库导入 + 桌面触摸滑动 + 蓝牙收文件（ESP32 自测源）** 同时进行。
+
+硬性 PASS：
+1. 手动 BMP 导入 `g_img_rc == 0`、`g_img_out_bytes == w*h*2`、`g_img_count == base+1`（在 BT 完成前捕获）；
+2. BT 会话 `g_bt_done` 增加、`g_bt_rc == 0`、`g_bt_bytes == 预期`、`g_bt_imp_rc == 0`，最终 `g_img_count == base+2`；
+3. `g_ao_under_dma` 增量 == 0、`g_wav_underrun` 增量 == 0（音频不欠载）；
+4. 触摸注入被消费：`home_index` 改变（第一/二/三页均按当前页选方向）；`g_img_busy_ticks/refr` 增长；
+5. `g_fault == 0`、`g_shell_rc == 0`。
+
+WARN（记录、不下 FAIL，作为后续治理输入）：
+- 任一热路径槽 `ms_max > 2 ms`；`g_perf_loop_over16 > 0`；`g_tick_ms_over20` 增长。
+- 若音乐正常播完（曲目较短）导致中途停播：仅 WARN，不当作错误。
+
+---
+
+## 5. 并发脚本说明（`tools/loop_concurrency_check.py`）
+
+```
+python tools/loop_concurrency_check.py                  # 默认：192x128 BMP + 音乐 + 触摸 + 224x152 蓝牙自测
+python tools/loop_concurrency_check.py --no-bt           # 不依赖 ESP32
+python tools/loop_concurrency_check.py --no-music        # 无声卡/TF 音乐也可跑
+python tools/loop_concurrency_check.py --w 256 --h 192   # 更长的导入窗口
+python tools/loop_concurrency_check.py --bt-w 160 --bt-h 120
+python tools/loop_concurrency_check.py --no-touch
+python tools/loop_concurrency_check.py --keep-gallery   # 不清空图库（计数断言放宽）
+```
+
+流程（前置写操作都在计时窗口外做完）：
+1. 健康检查（`g_boot_magic`、`g_loop_count` 变化）→ `goto_home` 回桌面；
+2. 清空图库（默认；`--keep-gallery` 跳过）→ 写测试 BMP 到卡 `/YMGUI/t_conc.bmp`；
+3. 预置触摸注入方向（按当前 `home_index`）、清空诊断计数、预置 `g_bt_recv_w/h`；
+4. 窗口开始：起播音乐（`g_wav_test=1`，等 `g_wav_state=1 && g_ao_playing=1`）→ 触发 BT（`g_bt_recv_req=1`）→ 触发图像导入（`g_img_test=1`）→ 触发触摸滑动（`g_bdtap_seq+1`）；
+5. 轮询手动导入完成，立即捕获 `img_rc / out_bytes / count / slice_ms_max`；然后等 BT 完成并等其异步导入落库；
+6. 停音乐（`g_wav_test=2`）；读取 `g_ao_under_dma`、`g_wav_underrun`、`g_tick_ms_*`、`g_perf_*`、`g_fault` 等；
+7. 打印表格 + PASS/FAIL；退出码 0 = 无 FAIL。
+
+迭代工具兼容：
+- 固件**未实现** `g_perf_*` 时脚本不报错，跳过逐服务表并提示"未打点（仅既有诊断）"；
+- `--no-bt` 时 BT 相关判据自动跳过；
+- 音乐文件缺失：`g_wav_rc<0` → 若 `--no-music` 未给则 FAIL 并提示缺 `/YMGUI/MUSIC/TOKYOHOT.WAV`。
+
+---
+
+## 6. 实施步骤
+
+| 步 | 内容 | 验证 |
+|---|---|---|
+| S1 | `src/main.c` 加 `g_perf_*` 全局、宏、清零钩子、槽位包裹、拍内忙时统计；不改服务顺序/逻辑 | 板级构建 `text/bss` 增量；宿主 `ci_check_host.sh` 不受影响（main.c 不进宿主） |
+| S2 | 空载验证：`g_perf_enable=1` vs `0` 对比 `g_refr_cyc`/`g_tick_ms_max`，确认打点开销 < 1%；读 `g_perf_*` 确认 12 槽位都在计数 | 上板 SWD 读数表 |
+| S3 | 跑 `loop_concurrency_check.py --no-bt` 与 `--no-bt --no-music`，拿到**单/双任务**基线 | PASS/FAIL + 打印表 |
+| S4 | 接 ESP32 跑完整四重并发（音乐 + 导入 + 触摸 + 蓝牙）；看 `g_ao_under_dma` 是否因 45~57 ms 擦写切片欠载 | 结果决定 §7 |
+| S5 | 依据 S4 定缓解措施（暂停擦写/预擦除/加缓冲），复测到音频欠载 0 | 回归 |
+
+## 7. 如果测出音频欠载的缓解顺序（先测后改，不先改）
+
+1. **优先测**：播放/录音活跃时把 `img_store` 的长切片（>10 ms，基本就是 QSPI 扇区擦写）**延后**——导入状态机在没有擦写请求时仍可推进读/转码小步；等音频空闲或暂停时再做擦写。
+2. 备选：空闲时**预擦除**目标数据扇区（利用无音频的间隙），导入时只写；仍受"擦除时 XIP 停摆"影响，但可避开音频窗口。
+3. 备选：加大音频 DMA 缓冲（2048→更大）——以 RAM 预算和 `audio_out.c` 复杂度换时间，不作为首选。
+4. 不全盘推迟：手写"暂停音频 50 ms 再继续"会引入可闻断音，除非前面方案不可行。

@@ -421,3 +421,18 @@ if (!img->use_key) {
 - **合并串**：`home_weather_sync()` 内按 highlow 是否为空拼 `"%s  %s"`，只有状态时就是单串（空态「等待天气」）；`home_wx_cond`/`home_wx_highlow` 改名 `home_wx_sub`。
 - **踩坑**：`PhoneUI_label()` 没有字号参数（永远 regular）；居中且带字号要用 `PhoneUI_label_ex()`（默认 left=0）。
 - **验证**：宿主闸门 0 失败 + 13/13 两遍一致；上板 `g_net_high_x10=90/low=60/temp=50/code=3`、`g_net_bad_pkts=0`、`g_fault=0`、`g_shell_rc=0`；截图 `build/weather_card_v4.png`；哈希闸门 2/2 PASS（bin `f663743e…`/elf `96330122…`，text 1,693,612 B）。
+
+---
+
+## 二十、主循环延迟打点方案 + 并发压测脚本（2026-12-17，仅方案/脚本）
+
+- 新增 `docs/MAIN_LOOP_LATENCY_PLAN.md`：
+  - 明确 `g_tick_ms_max` 是拍间隔（含 16ms 目标节拍 delay），不等于阻塞耗时；
+  - 设计 `g_perf_*`（12 槽位：TOUCH/UART/RNG/SPI/BT/RENDER/WAV/REC/IMG/IMG_MK/QSPI_PROV/PWM；每槽 max 周期/ms、调用次数、>2ms 次数）+ 拍内忙时 max/超 16ms 计数；约 224 B `.bss`，零行为变更；含清零钩子与开销验证方法。
+  - 验收指标：热路径六槽 ≤2ms、音频欠载增量 0、手动导入与蓝牙导入均成功、触摸翻页生效、g_fault=0。
+  - 若实测欠载，缓解顺序：暂停/延后擦写切片 → 空闲预擦除 → 加音频缓冲（带 RAM 预算评估）。
+- 新增 `tools/loop_concurrency_check.py`：
+  - 场景：音乐（`g_wav_test=1`）+ 图库 BMP 导入（`g_img_test=1`）+ 桌面触摸滑动（`g_bdtap_seq`）+ 蓝牙自测收文件（`g_bt_recv_req=1`）；
+  - 硬 PASS：手动导入 rc=0/字节对/分片>=4/图库+1；蓝牙 done+1/rc=0/字节对/imp_final=0/最终 +2；`g_ao_under_dma`、`g_wav_underrun` 增量 0；`home_index` 变化；`g_fault=0`、`g_shell_rc=0`；
+  - 固件未打点时自动跳过 `g_perf_*` 表，仍可用既有诊断跑通；支持 `--no-bt/--no-music/--no-touch/--keep-gallery/--w/--h` 等。
+- 状态：**方案与脚本已出，固件打点尚未实施**（按方案 §6 待评审后做 S1）。
