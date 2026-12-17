@@ -171,6 +171,7 @@ extern volatile int      g_net_pm25;
 extern volatile int      g_net_aqi;
 extern volatile int      g_net_code;       /* 天气码，-1 = 没收到过 */
 extern volatile uint8_t  g_net_wx_text[24];/* $WD 的 UTF-8 天气文本（"晴"） */
+extern volatile uint8_t  g_net_city[24];    /* $WD v1.1 追加的 UTF-8 城市名；空 = 旧帧/未给 */
 
 extern volatile int      g_net_wf_up;      /* $WF：1=已连上 */
 extern volatile int      g_net_wf_rssi;
@@ -338,7 +339,7 @@ void BoardNet_ClockHH(char* out, int n);      /* "HH"   ┐ 桌面大时间用�
 void BoardNet_ClockMM(char* out, int n);      /* "MM"   ┘ 让冒号闪烁不把分钟挤位 */
 int  BoardNet_ColonBlink(void);               /* 1 = 冒号该亮（秒为偶数时亮，1 s 周期） */
 void BoardNet_DateText(char* out, int n);     /* "10月8日 星期四" */
-void BoardNet_WeatherText(char* out, int n);  /* "晴 / 20℃" */
+void BoardNet_WeatherText(char* out, int n);  /* "<city> 晴 / 20℃"；无 city 时不加前缀 */
 int  BoardNet_WeatherCode(void);              /* 天气码；-1 = 没收到，图标按它选 */
 
 /* ---- 逐城天气（给天气 app 用，2026-10-10）----

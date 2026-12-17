@@ -96,6 +96,7 @@ volatile int      g_net_pm25 = -1;
 volatile int      g_net_aqi  = -1;
 volatile int      g_net_code = -1;
 volatile uint8_t  g_net_wx_text[24];
+volatile uint8_t  g_net_city[24];    /* $WD v1.1 第 7 个负载字段：UTF-8 城市名（可为空） */
 
 volatile int      g_net_wf_up;
 volatile int      g_net_wf_rssi;
@@ -563,7 +564,9 @@ static int parse_frame(const uint8_t* line, uint32_t len)
 
     if (nf >= 6 && f[0][0] == 'W' && f[0][1] == 'D')
     {
-        /* $WD,<temp_x10>,<rh>,<pm25>,<aqi>,<code>,<text> */
+        /* $WD,<temp_x10>,<rh>,<pm25>,<aqi>,<code>,<text>[,<city>]
+         * 第 7 个负载字段 city 是 2026-12-17 v1.1 追加的；旧对端不带时清空，
+         * 避免上次收到的城市名被错误地保留到新一帧上。 */
         g_net_temp_x10 = to_int(f[1]);
         g_net_rh       = to_int(f[2]);
         g_net_pm25     = to_int(f[3]);
@@ -580,6 +583,17 @@ static int parse_frame(const uint8_t* line, uint32_t len)
             ++i;
         }
         g_net_wx_text[i] = 0;
+
+        /* 城市名同理按字节整段拷贝；缺省 / 对端占位 '-' / '?' 都按「无城市」处理。 */
+        i = 0;
+        t = (nf >= 8) ? f[7] : "";
+        while (t[i] != 0 && i + 1u < (uint32_t)sizeof(g_net_city))
+        {
+            g_net_city[i] = (uint8_t)t[i];
+            ++i;
+        }
+        g_net_city[i] = 0;
+        if (g_net_city[0] == '-' || g_net_city[0] == '?') g_net_city[0] = 0;
         g_net_wd_pkts++;
         return 0;
     }
@@ -1557,6 +1571,20 @@ void BoardNet_WeatherText(char* out, int n)
     }
 
     int k = 0;
+
+    /* v1.1：有城市名时加前缀（如 "柳州 小雨 / 5℃"）。
+     * 城市名来自 $WD 第 7 个负载字段，旧帧没有该字段时 g_net_city 为空。
+     * 按 UTF-8 字节拷贝，不做字符级拆分；n 小的时候自然截断，始终 NUL 结尾。 */
+    if (g_net_city[0] != 0)
+    {
+        int ci = 0;
+        while (g_net_city[ci] != 0 && k < n - 1)
+        {
+            out[k++] = (char)g_net_city[ci++];
+        }
+        if (k < n - 1) out[k++] = ' ';
+    }
+
     const char* t = (const char*)g_net_wx_text;
     if (t[0] != 0)
     {

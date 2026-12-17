@@ -389,5 +389,5 @@ if (!img->use_key) {
 - **边界**：`192.168.1.5` 是内网 IP，不能反推位置；查的是访问互联网时的公网出口 IP，只到城市级，NAT/VPN 可能定位到其他城市。
 - **ESP32 侧**（仓库 `E:/workbuddy/esp32-com8`，本地未提交）：`uplink_task` 在 WiFi 连上后调用一次 `geoip_resolve_once()`，HTTP GET `ip-api.com`（`lang=zh-CN`）取 `city`，用 **42 城**静态映射表换成 sojson 城市码；失败/未收录一律回退 `CONFIG_UPLINK_CITY_CODE`。单任务、复用 `s_resp[]`、每次 `cleanup()`，超时 5 s。
 - **协议兼容**：`$WD` 末尾追加可选第 7 字段 `<city>`（UTF-8，如 `柳州市`），记入 `docs/ESP32_LINK_PROTOCOL.md` §2.1.1（v1.1）。旧 STM32 只取前 6 字段，已验证 `g_net_bad_pkts=0`，无需同步升级。
-- **实测**：本机公网出口被识别为「柳州」→ 城市码 `101300301`，ESP32 日志 `天气: 柳州市 温度 5.0 C ... 小雨`，STM32 `g_net_temp_x10=50`、`g_net_code=3`、第一页显示「小雨 / 5℃」（截图 `build/geoip_home.png`）。
-- **待办（下一轮）**：STM32 读取 `$WD` 第 7 字段，给第一页天气加城市前缀（如「柳州 小雨 / 5℃」）。
+- **实测**：本机公网出口被识别为「柳州」→ 城市码 `101300301`，ESP32 日志 `天气: 柳州市 温度 5.0 C ... 小雨`，STM32 `g_net_temp_x10=50`、`g_net_code=3`、第一页显示「柳州市 小雨 / 5℃」（截图 `build/city_weather_home.png`）。
+- **STM32 侧已补齐（2026-12-17 晚）**：`src/uart_link.c` 解析 `$WD` 第 7 个负载字段到 `g_net_city[24]`（UTF-8 整段拷贝，缺省/'-'/'?' 视为无城市），`BoardNet_WeatherText()` 在天气/温度前加城市名；`net_weather()` 与桌面刷新逻辑不变，翻译层对未知城市名原样输出。宿主自检 0 失败、13/13 raw565 两遍一致；板级 `g_net_bad_pkts=0`，`g_net_city` 读回“柳州市”。固件 bin `d03eeb64…` / elf `0ee779fb…`，text `1,693,388`（+160 B）、bss +24 B，哈希闸门 2/2 PASS。
