@@ -31,7 +31,7 @@
 | --- | --- | --- | --- |
 | PB6 / PB7 | I2C1 (AF4, 开漏) | SCL / SDA | I²C 控制 |
 | PC6 | I2S2_MCK | MCLK | 主时钟 |
-| PD3 / PB9 | I2S2_CK / I2S2_WS | BCLK / LRCK | ⚠ **PB9 与 UART4_TX 复用**：音频激活时为 LRCK，空闲时还给 UART4 |
+| PD3 / PB9 | I2S2_CK / I2S2_WS | BCLK / LRCK | PB9 专用于 LRCK（ESP32 串口已迁 UART8，不再复用） |
 | PB15 / PC2 | I2S2_SDO / I2S2_SDI | DIN / DOUT | 放音 PB15→DIN；录音 DOUT→PC2 |
 | 5V / GND | — | VCC / GND | 模块外接 5V，必插喇叭 |
 
@@ -39,7 +39,7 @@
 
 | STM32 | 复用 | 接 ESP32 | 说明 |
 | --- | --- | --- | --- |
-| PB9 / PB8 | UART4_TX / UART4_RX | GPIO22 / GPIO1 | 控制 / 上行链路，921600 8N1，无流控；⚠ **PB9 与 I2S2_WS(LRCK) 复用**，音频激活时让给 LRCK |
+| PE1 / PE0 | UART8_TX / UART8_RX | GPIO22 / GPIO1 | 控制 / 上行链路（回退通道），921600 8N1，无流控；2026-12-17 由 PB9/PB8 迁来（PB9 专归 ES8311 LRCK） |
 | PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | GPIO18 / GPIO23 / GPIO19 | 批量数据，STM32 主 / ESP32 从（SCK / MOSI / MISO） |
 | PC5 | GPIO（软件 CS） | GPIO4 | 片选 CS，软件控制 |
 | PC0 | GPIO（输入） | GPIO21（READY） | ESP32 就绪指示 |
@@ -85,7 +85,7 @@ probe-rs reset    $P                            # ⚠ download 后必须 reset�
 | 文件 | 真实 | TF 卡目录浏览 / 选择 / 排序 / 删除；「蓝牙接收」会话依赖 ESP32 链路 |
 | 笔记 | 真实 | 正文保存 / 读取 TF 卡 `/YMGUI/NOTE/*.txt` |
 | 设置 | 真实 | 亮度 / 主题 / 半透明等配置持久化；WiFi、蓝牙开关经 ESP32 `$RD` 回流（依赖 ESP32 链路） |
-| 天气 | 真实（依赖 ESP32） | 多城市天气，经 UART4 来自 ESP32 |
+| 天气 | 真实（依赖 ESP32） | 多城市天气，经 ESP32 链路（SPI1，回退 UART8）获取 |
 | 时钟 | 真实 | 秒表计时（系统 tick 驱动） |
 | 计算器 | 真实 | 本地四则运算 |
 | 任务 | 界面演示 | 5 条内置示例任务 + 本地勾选 / 添加（不持久化） |
@@ -96,7 +96,7 @@ probe-rs reset    $P                            # ⚠ download 后必须 reset�
 | 相机 | 界面演示 | 模拟取景框，未调用摄像头 |
 | 浏览器 | 界面演示 | 演示页面，不加载网页 |
 - **中文输入法**：拼音 → 候选 → 上屏（单字 7291 + 词组 47280；词组词典常驻外部 Flash、零 RAM 索引，但**需先灌库**，否则退回单字）。
-- **时间 / 天气**：经 ESP32（UART4）取 NTP 时间 + 天气，状态栏与天气 App 显示。
+- **时间 / 天气**：经 ESP32 链路取 NTP 时间 + 天气，状态栏与天气 App 显示。
 - **蓝牙收文件**：手机 SPP → ESP32 → SPI1 → 本板 TF 卡 → 图库（文件管理器「蓝牙接收」分类带进度条）。
 - **音乐 / 录音**：走 ES8311（I2S2 TX DMA 放音 / I2S2 主收录音）。
 - **图片库**：TF 卡 BMP/JPEG → RGB565 → 灌 W25Q128 → XIP 零 RAM 显示；相册缩放为双线性。

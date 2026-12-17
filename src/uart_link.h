@@ -1,15 +1,17 @@
 /* ===========================================================================
- * ESP32 ↔ STM32H743 串口链路（**UART4 / PB9-TX / PB8-RX**，**921600** 8N1）
+ * ESP32 ↔ STM32H743 串口链路（**UART8 / PE1-TX / PE0-RX**，**921600** 8N1）
  *
- * ⚠ 2026-10-09 换外设：原先是 USART6(PC6/PC7)。PC6 那根命令线始终不通，
- *   双向发波验证过「PC6 与对端无电气连接」，而 **USART6 在 LQFP100 上只有
- *   PC6/PC7 一组**（PG14/PG9 该封装没有）⇒ 换脚只能换外设，改到 UART4。
- *   PB9/PB8 官方功能是摄像头 SCCB 的 SDA/SCL，摄像头未插即空闲。
- *   （PC7 在排针上紧邻 PC6，故此前"PC6 不在排针"的判断已证伪——真正原因是接错位置。）
+ * ⚠ 2026-12-17 迁脚（新板接线）：原先在 UART4(PB9/PB8)，但 PB9 同时是
+ *   ES8311 的 I2S2_WS(LRCK)：两边只能靠"放音时借脚、停声还脚"轮换。
+ *   为根治复用，ESP32 串口改用 **UART8（PE1=TX / PE0=RX，AF8）**：
+ *   PE0/PE1 官方功能是摄像头 DCMI_D2/D3（摄像头未插即空闲）；
+ *   PB9 从此专归 I2S2_WS，PB8 空闲。
+ *   ⚠ 旧板按 PB9/PB8 接的串口线在本固件下不通（SPI1 主链路不受影响）。
+ *   （历史：更早的 USART6 PC6/PC7 命令线实测无电气连接，已弃用。）
  *
  * 接线：
- *   PB9 (UART4_TX) → 对端帧口的 RX
- *   PB8 (UART4_RX) ← 对端帧口的 TX
+ *   PE1 (UART8_TX) → 对端命令口的 RX（对端 CONFIG_UPLINK_CMD_RX_GPIO=22 → GPIO22）
+ *   PE0 (UART8_RX) ← 对端帧口的 TX（对端 UART0 TX → GPIO1）
  *   GND ↔ GND
  *
  * ⚠ 2026-10-09 实测更正：对端**帧口默认是 UART0 = GPIO1(TX)/GPIO3(RX)**，
@@ -82,8 +84,9 @@
  *     之后**按长度收**恰好 len 字节 —— 负载里含 '$' 或换行都不会乱。
  *     本模块由此多出一个"二进制模式"：进入后字节不再参与行重组。
  *
- *   ⚠ 发送方向要接一根线：PB9(UART4_TX) → 对端命令口的 RX。
- *     默认推荐接到 **GPIO16**（对端 UART2 的 RX，纯 GPIO）；
+ *   ⚠ 发送方向要接一根线：PE1(UART8_TX) → 对端命令口的 RX。
+ *     对端当前配置为 **GPIO22**（CONFIG_UPLINK_CMD_RX_GPIO=22）；
+ *     换脚只改对端这个配置项即可；
  *     **不要**接到 GPIO3 —— 那是开发板上标 "RX" 的脚，已被板载 CH340 的 TX
  *     驱动着，两个推挽驱动同一条线会形成直通电流。
  *     判据：g_cmd_tx 涨而 g_cmd_rx 不涨 ⇒ 这根线没接（或对端没在听）。
@@ -93,24 +96,25 @@
  * 1. **不能用 HAL 的 HAL_UART_Receive_IT()**。
  *    厂商 third_party/SYSTEM/usart/usart.c 强定义了 `HAL_UART_RxCpltCallback()`
  *    和 `HAL_UART_MspInit()` —— 这俩是**全局唯一**符号，不是 per-instance 的：
- *      - MspInit 里 `if (huart->Instance == USART_UX)`（= USART1）⇒ 给 UART4 调
+ *      - MspInit 里 `if (huart->Instance == USART_UX)`（= USART1）⇒ 给 UART8 调
  *        HAL_UART_Init 时**时钟和 GPIO 一个都不会配**，波特率也算错；
  *      - RxCpltCallback 同样只认 USART1 ⇒ 开 IT 接收的话，收完一字节没人重启
  *        下一轮，链路一帧之后就死。
  *    ⇒ 本模块：GPIO/时钟/波特率**自己配**（不走 MspInit）；
  *      接收**自己写 ISR 直接读 RDR**（不走 HAL_UART_IRQHandler / 回调）。
  *
- * 2. **UART4 挂在 APB1**，时钟源默认 D2PCLK1 = PCLK1 = 100 MHz
+ * 2. **UART8 挂在 APB1**，时钟源默认 D2PCLK1 = PCLK1 = 100 MHz
  *    （厂商 sys.c：SYSCLK 400M / HCLK 200M / APB1 = APB2 = 100M，两个都是 /2，
- *    所以换成 UART4 之后波特率分频与原来 USART6 完全相同）。HAL 的
- *    UART_GETCLOCKSOURCE 认 UART4（stm32h7xx_hal_uart_ex.h:286），未用 RCCEx
+ *    所以换成 UART8 之后波特率分频与原来 USART6 完全相同）。HAL 的
+ *    UART_GETCLOCKSOURCE 认 UART8（stm32h7xx_hal_uart_ex.h:394），未用 RCCEx
  *    改过源时取的就是 PCLK1 ⇒ 波特率算得对。
  *    2026-10-09 提到 921600：整数分频 BRR=109 ⇒ 实际 917 431（−0.45%），
  *    对端 80 MHz + 小数分频（<0.02%）⇒ 合计约 0.46%，在 8N1/16 倍采样容差内。
  *
  * 3. **中断向量要手工开槽**。启动文件原来是 `.rept 150` 全落 Default_Handler
- *    （死循环）。**UART4_IRQn = 52**，150 现拆成 49 + 1 + 2 + 1 + 18 + 1 + 49 + 1 + 28
- *    （已为 SDMMC1/IRQ49、USART6/IRQ71（停用保留）、JPEG/IRQ121 开过槽）。
+ *    （死循环）。**UART8_IRQn = 83**（2026-12-17 第十次开槽：IRQ72..120 段拆成
+ *    11 + UART8 + 37）。已开槽：DMA1_Stream4/15、USART1/37、EXTI15_10/40、
+ *    SDMMC1/49、UART4/52（已弃用）、TIM6/54、USART6/71（停用保留）、UART8/83、JPEG/121。
  *
  * 判据（SWD 直接读，不需要屏幕也不需要串口助手）：
  *   g_uart_rc       = 0       初始化成功

@@ -450,7 +450,7 @@ static void i2s_gpio_init(void)
     HAL_GPIO_Init(GPIOC, &g);
     g.Pin = GPIO_PIN_3;               /* PD3 = I2S2_CK */
     HAL_GPIO_Init(GPIOD, &g);
-    g.Pin = GPIO_PIN_9;               /* PB9 = I2S2_WS ⚠ 会顶掉 UART4_TX，stop 时还原 */
+    g.Pin = GPIO_PIN_9;               /* PB9 = I2S2_WS（专归 ES8311 LRCK；UART 已迁 UART8，不再借用）*/
     HAL_GPIO_Init(GPIOB, &g);
     g.Pin = GPIO_PIN_15;              /* PB15 = I2S2_SDO → 模块的 DIN */
     HAL_GPIO_Init(GPIOB, &g);
@@ -458,19 +458,6 @@ static void i2s_gpio_init(void)
     HAL_GPIO_Init(GPIOC, &g);
     g.Pin = GPIO_PIN_2;               /* PC2 = I2S2_SDI（录音用，本版不用）*/
     HAL_GPIO_Init(GPIOC, &g);
-}
-
-/* 把 PB9 还给 UART4_TX（uart_link.c 开机时的配置）：借出去的脚用完必须还回去。 */
-static void i2s_gpio_release(void)
-{
-    GPIO_InitTypeDef g;
-
-    g.Mode      = GPIO_MODE_AF_PP;
-    g.Pull      = GPIO_PULLUP;
-    g.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
-    g.Alternate = GPIO_AF8_UART4;
-    g.Pin       = GPIO_PIN_9;
-    HAL_GPIO_Init(GPIOB, &g);
 }
 
 /* ★ 2026-10-16（补丁18）：同一个 SPI2 需要两套角色 —— 放音=**主发**、录音=**主收**。
@@ -1187,7 +1174,6 @@ void audio_out_capture_stop(void)
      * 放音下一次起播本来就会走 i2s_init() 重配，这里显式还原是为了"离开采集态就干净"。 */
     MODIFY_REG(SPI2->CFG1, SPI_CFG1_FTHLV, 0u);
     SPI2->IFCR = 0x0FF8u;
-    i2s_gpio_release();                 /* PB9 还给 UART4 */
 
     s_cap_ready = 0u;
     g_cap_on    = 0u;
@@ -1849,7 +1835,6 @@ static void ao_pause_stop_transport(void)
     tim6_stop();
     i2s_dma_stop();                     /* 没起 DMA 时内部直接返回 */
     i2s_stop();
-    i2s_gpio_release();                 /* PB9 还给 UART4 */
     g_ao_playing = 0u;
     g_ao_codec   = 0u;
     s_wr = 0u;

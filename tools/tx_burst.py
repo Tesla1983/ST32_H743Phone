@@ -48,10 +48,11 @@ CHIP = "STM32H743VITx"
 REQ_NAME = {1: "$?PING", 2: "$?WEA", 3: "$?WGET"}
 
 # 覆盖命令通道当前用到的引脚与外设（换脚时改这里）
-TX_PIN = ("B", 9)      # PB9
-RX_PIN = ("B", 8)      # PB8
-UART_BASE = 0x40004C00  # UART4
-GPIO_BASE = {"B": 0x58020400}
+# 2026-12-17：ESP32 串口从 UART4(PB9/PB8) 迁到 UART8(PE1/PE0)
+TX_PIN = ("E", 1)      # PE1 = UART8_TX
+RX_PIN = ("E", 0)      # PE0 = UART8_RX
+UART_BASE = 0x40007C00  # UART8
+GPIO_BASE = {"E": 0x58021000}
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -104,7 +105,10 @@ def show_pin_state():
     base = GPIO_BASE[TX_PIN[0]]
     moder = rd32(base + 0x00)
     otyper = rd32(base + 0x04)
-    afrh = rd32(base + 0x24)          # PIN8..15 走 AFRH
+    # PIN0..7 走 AFRL(0x20)，PIN8..15 走 AFRH(0x24)
+    def afreg(pin):
+        return rd32(base + (0x24 if pin >= 8 else 0x20))
+    afr_tx, afr_rx = afreg(TX_PIN[1]), afreg(RX_PIN[1])
     cr1 = rd32(UART_BASE + 0x00)
     brr = rd32(UART_BASE + 0x0C)
 
@@ -114,20 +118,20 @@ def show_pin_state():
     print("---- 抓之前先确认软件侧（免得抓完再查）----")
     if moder is not None:
         m = bits(moder, 2 * TX_PIN[1] + 1, 2 * TX_PIN[1])
-        print("  PB9 MODER=%d（%s）" % (m, "复用AF" if m == 2 else "!! 不是 AF"))
+        print("  PE1 MODER=%d（%s）" % (m, "复用AF" if m == 2 else "!! 不是 AF"))
         m = bits(moder, 2 * RX_PIN[1] + 1, 2 * RX_PIN[1])
-        print("  PB8 MODER=%d（%s）" % (m, "复用AF" if m == 2 else "!! 不是 AF"))
-    if afrh is not None:
-        print("  PB9 AFR =%d（UART4 应为 8）  PB8 AFR =%d"
-              % (bits(afrh, 4 * (TX_PIN[1] - 8) + 3, 4 * (TX_PIN[1] - 8)),
-                 bits(afrh, 4 * (RX_PIN[1] - 8) + 3, 4 * (RX_PIN[1] - 8))))
+        print("  PE0 MODER=%d（%s）" % (m, "复用AF" if m == 2 else "!! 不是 AF"))
+    if afr_tx is not None:
+        print("  PE1 AFR =%d（UART8 应为 8）  PE0 AFR =%d"
+              % (bits(afr_tx, 4 * (TX_PIN[1] % 8) + 3, 4 * (TX_PIN[1] % 8)),
+                 bits(afr_rx, 4 * (RX_PIN[1] % 8) + 3, 4 * (RX_PIN[1] % 8))))
     if otyper is not None:
-        print("  PB9 OT  =%d（0=推挽）" % bits(otyper, TX_PIN[1], TX_PIN[1]))
+        print("  PE1 OT  =%d（0=推挽）" % bits(otyper, TX_PIN[1], TX_PIN[1]))
     if cr1 is not None:
-        print("  UART4 CR1=0x%08X  UE=%d TE=%d RE=%d"
+        print("  UART8 CR1=0x%08X  UE=%d TE=%d RE=%d"
               % (cr1, (cr1 >> 0) & 1, (cr1 >> 3) & 1, (cr1 >> 2) & 1))
     if brr:
-        print("  UART4 BRR=%d  ⇒ 实际 %d baud（标称 921600）" % (brr, 100000000 // brr))
+        print("  UART8 BRR=%d  ⇒ 实际 %d baud（标称 921600）" % (brr, 100000000 // brr))
     print("")
 
 
@@ -157,7 +161,7 @@ def main():
     tx0 = rd1("g_cmd_tx", tab)
     print("  开始连发 %s，%.0f 秒，每 %.1f s 一帧" % (REQ_NAME.get(a.req, "?"),
                                                    a.seconds, a.interval))
-    print("  现在就可以开 Logic 抓 %s 了" % ("PB%d" % (TX_PIN[1],)))
+    print("  现在就可以开 Logic 抓 %s 了" % ("PE%d" % (TX_PIN[1],)))
     print("")
     sys.stdout.flush()
 

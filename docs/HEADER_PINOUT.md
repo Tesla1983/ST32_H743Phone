@@ -94,22 +94,22 @@
 | 73 | **PB5**  |  91 | SPI1_MOSI        | LCD2 LT_MOSI    | UART5_RX             | 板载占用       |
 | 74 | **PB6**  |  92 | DCMI_D5          | 摄像头 D5          | USART1_TX / UART5_TX | 摄像头（未插即空闲） |
 | 75 | **PB7**  |  93 | DCMI_VSYNC       | 摄像头 VSYNC       | USART1_RX            | 摄像头（未插即空闲） |
-| 76 | **PB8**  |  95 | DCMI_SCL         | 摄像头 SCCB SCL    | UART4_RX             | 摄像头（未插即空闲） |
-| 77 | **PB9**  |  96 | DCMI_SDA         | 摄像头 SCCB SDA    | UART4_TX             | 摄像头（未插即空闲） |
-| 78 | **PE0**  |  97 | DCMI_D2          | 摄像头 D2          | UART8_RX             | 摄像头（未插即空闲） |
-| 79 | **PE1**  |  98 | DCMI_D3          | 摄像头 D3          | UART8_TX             | 摄像头（未插即空闲） |
+| 76 | **PB8**  |  95 | DCMI_SCL         | 摄像头 SCCB SCL    | UART4_RX             | 空闲（原 UART4_RX，2026-12-17 迁走） |
+| 77 | **PB9**  |  96 | DCMI_SDA         | 摄像头 SCCB SDA    | UART4_TX             | 项目占用（ES8311 I2S2_WS/LRCK） |
+| 78 | **PE0**  |  97 | DCMI_D2          | 摄像头 D2          | UART8_RX             | 项目占用（ESP32 UART8_RX） |
+| 79 | **PE1**  |  98 | DCMI_D3          | 摄像头 D3          | UART8_TX             | 项目占用（ESP32 UART8_TX） |
 | 80 | **PC15** |   9 | RTC 晶振           | 32.768 kHz      | -                    | 板载占用       |
 
 ## 命令通道 TX 该怎么换脚
 
 命令通道是查询-响应，要 TX + RX 两根。按推荐度排序：
 
-| 方案       | TX  | RX  | 序列      | 外设 / IRQ       | 官方功能                      | 改动量                     |
+| 方案       | TX  | RX  | 序列      | 外设 / IRQ       | 官方功能                      | 状态 / 改动量                     |
 | :------- | :-- | :-- | :------ | :------------- | :------------------------ | :---------------------- |
-| **A 首推** | PC6 | PC7 | 48 / 49 | USART6 / IRQ71 | 摄像头 D0 / D1（未插即空闲）        | **零改动**                 |
-| B        | PB9 | PB8 | 78 / 77 | UART4 / IRQ52  | 摄像头 SCCB SDA / SCL（未插即空闲） | 换外设 + 向量表开槽             |
-| C        | PE1 | PE0 | 79 / 78 | UART8 / IRQ83  | 摄像头 D3 / D2（未插即空闲）        | 换外设 + 向量表开槽             |
-| D        | PB6 | PB7 | 75 / 76 | USART1 / IRQ37 | 摄像头 D5 / VSYNC            | 换外设，且 USART1 与 CH340 共用 |
+| **UART8（已落地）** | PE1 | PE0 | 79 / 78 | UART8 / IRQ83  | 摄像头 D3 / D2（未插即空闲）        | 2026-12-17 起 ESP32 串口用这对；PB9 专归 ES8311 LRCK |
+| 历史（已弃用） | PB9 | PB8 | 78 / 77 | UART4 / IRQ52  | 摄像头 SCCB SDA / SCL（未插即空闲） | 与 ES8311 I2S2_WS(PB9) 冲突，2026-12-17 迁走 |
+| 历史（已弃用） | PC6 | PC7 | 48 / 49 | USART6 / IRQ71 | 摄像头 D0 / D1；PC6 现为 ES8311 MCLK | 命令线实测无电气连接 |
+| 不可用 | PB6 | PB7 | 75 / 76 | USART1 / IRQ37 | 现为 ES8311 I2C1 | 与 ES8311 I2C 冲突 |
 
 **已被排除的组合**（别踩）：
 

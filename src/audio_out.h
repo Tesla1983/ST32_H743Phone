@@ -48,7 +48,7 @@ typedef int (*audio_out_feeder)(int16_t *dst, uint32_t frames);
  */
 int  audio_out_start(void);
 
-/** 停止出声：停 TIM6 心跳 → I2S 挂起 → 回收 PB9 给 UART4_TX → codec 挂起 */
+/** 停止出声：停 TIM6 心跳 → I2S 挂起 → codec 挂起（PB9 专归 LRCK，不再归还 UART） */
 void audio_out_stop(void);
 
 /**

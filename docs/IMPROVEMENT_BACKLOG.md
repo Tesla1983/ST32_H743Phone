@@ -49,3 +49,7 @@
 - `bash host_check/ci_check_host.sh` → rc=0：`phone_shell selftest: OK`；13/13 raw565、尺寸 307200、两遍逐字节一致。
 - 板级重建 `cmake --build build --target ymgui-bin` → `python3 ci/check_firmware_hash.py build ci/firmware_reference.sha256` **2/2 PASS**（bin `be50b3d4…` / elf `fa664058…`，与参考一致；本轮仅改注释/脚本/文档）。
 - CI：`firmware-build`（固件构建+哈希闸门）与 `host-check`（宿主自检+UI 确定性）两个 job。
+
+### 补充（2026-12-17）：PB9 复用根治
+
+原评审第 4 条「硬件复用关系」落地：ESP32 串口由 UART4(PB9/PB8) 迁到 **UART8(PE1/PE0)**，PB9 专归 ES8311 I2S2_WS(LRCK)，不再放音借脚/停声还脚。新板接线按 README 表改 PE1/PE0；验证见 `docs/upstream/README.md` §十五。

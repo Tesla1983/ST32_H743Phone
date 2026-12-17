@@ -87,8 +87,7 @@ static int at_i2s_init(void)
     HAL_GPIO_Init(GPIOC, &g);
     g.Pin = GPIO_PIN_3;               /* PD3 = I2S2_CK（摄像头 PWDN 脚，空闲）*/
     HAL_GPIO_Init(GPIOD, &g);
-    g.Pin = GPIO_PIN_9;               /* PB9 = I2S2_WS ⚠ 占用即作废 UART4 回退 TX
-                                          （其 RX 线第十八版已拆，本就只剩半边）*/
+    g.Pin = GPIO_PIN_9;               /* PB9 = I2S2_WS（专归 ES8311 LRCK）*/
     HAL_GPIO_Init(GPIOB, &g);
     g.Pin = GPIO_PIN_15;              /* PB15 = I2S2_SDO（方案 A 主选 DOUT）*/
     HAL_GPIO_Init(GPIOB, &g);
@@ -180,8 +179,6 @@ static int at_i2s_init(void)
 
 static void at_i2s_teardown(void)
 {
-    GPIO_InitTypeDef g;
-
     /* 先挂起再关（照 HAL_I2S_Suspend 的模式）：CSUSP 等当前帧自然结束、
      * 硬件清 CSTART，再关 SPE —— 不在时钟中途硬切，codec 侧不会看到半个帧。 */
     if (READ_BIT(s_hi2s.Instance->CR1, SPI_CR1_CSTART) != 0UL)
@@ -196,16 +193,8 @@ static void at_i2s_teardown(void)
     }
     __HAL_I2S_DISABLE(&s_hi2s);
 
-    /* PB9 还给 UART4_TX（uart_link.c 开机时的配置：AF8 / 上拉 / 高速）——
-     * 测试做完把回退路径还回去，别让一次自检悄悄改掉启动状态。 */
-    g.Pin       = GPIO_PIN_9;
-    g.Mode      = GPIO_MODE_AF_PP;
-    g.Pull      = GPIO_PULLUP;
-    g.Speed     = GPIO_SPEED_FREQ_HIGH;
-    g.Alternate = GPIO_AF8_UART4;
-    HAL_GPIO_Init(GPIOB, &g);
-
-    /* 其余 I2S 脚（PC6/PD3/PB15/PC1/PC2）留在 AF 上，但外设已关 ⇒ 输出驱动器
+    /* PB9 专归 I2S2_WS(LRCK)：不再还原成 UART4_TX（ESP32 串口 2026-12-17 已迁
+     * UART8 PE1/PE0）。其余 I2S 脚（PC6/PD3/PB15/PC1/PC2）留在 AF 上，但外设已关 ⇒ 输出驱动器
      * 关闭、等效悬空输入，无害，不额外恢复。 */
 }
 

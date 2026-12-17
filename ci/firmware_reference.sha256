@@ -2425,5 +2425,20 @@
 # 【上一版基线（网格，2026-12-16）】
 # be50b3d463dfdc83e749a3672bd0e46238b1c5679c8179c85d07d1851f935331  ymgui-h743.bin
 # fa6640580456283f66c271946ef97894cd020a5ae5057e73a849bb3d0b48866a  ymgui-h743.elf
-21aef5975571b19315aefaabfde775dd8f89f369c98beae7d4e7429ec6eabe8f  ymgui-h743.bin
-668706845db65689713ba6e2ef6b4cb8f9b5f2b52bc7ae77ecf3f081b8c121f9  ymgui-h743.elf
+# 21aef5975571b19315aefaabfde775dd8f89f369c98beae7d4e7429ec6eabe8f  ymgui-h743.bin
+# 668706845db65689713ba6e2ef6b4cb8f9b5f2b52bc7ae77ecf3f081b8c121f9  ymgui-h743.elf
+# [2026-12-17] ESP32 串口迁 UART8（PE1/PE0），PB9 专归 I2S2_WS
+# 原 UART4(PB9/PB8) 与 ES8311 I2S2_WS(LRCK/PB9) 复用，只能放音借脚、停声还脚；
+# 迁 UART8(PE1=TX / PE0=RX, AF8) + 向量表第十次开槽 IRQ83 UART8；audio_out 删除
+# i2s_gpio_release（PB9 不再还原给 UART4）；注释与工具同步更新。
+# 验证：上板 g_uart_rc=0 / g_uart_baud=921600 / g_shell_rc=0 / g_fault=0；
+# GPIOE MODER=0xaaaabfaa、AFRL=0xc000c988（PE0/PE1=AF8）；g_cmd_req=1 -> g_cmd_tx 0->1、
+# g_uart_err_fe=0；播放音乐 g_ao_playing=1 / g_ao_rc=0、GPIOB AFRH 读出 PB9=AF5(I2S2_WS)；
+# host_check/ci_check_host.sh 通过（0 失败、13/13 raw565 两遍一致）。
+# [尺寸] text 1,693,332 -> 1,693,228（-104 B）；data 4,488 / bss 773,724 不变；
+#        FLASH 1,697,724 B（80.95%）。
+# [上一版基线（P1-1 分片）]
+# 21aef5975571b19315aefaabfde775dd8f89f369c98beae7d4e7429ec6eabe8f  ymgui-h743.bin
+# 668706845db65689713ba6e2ef6b4cb8f9b5f2b52bc7ae77ecf3f081b8c121f9  ymgui-h743.elf
+c5a5aea7f69735697803b04051f2e89c321fe85cd46b2f79181d707b55ca885f  ymgui-h743.bin
+0ce15a70f354dcc2756848783e693e99cd23eb3f1bb27053503fc2b23e7e5c2c  ymgui-h743.elf

@@ -31,7 +31,7 @@ Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`
 | --- | --- | --- | --- |
 | PB6 / PB7 | I2C1 (AF4, open-drain) | SCL / SDA | I²C control |
 | PC6 | I2S2_MCK | MCLK | master clock |
-| PD3 / PB9 | I2S2_CK / I2S2_WS | BCLK / LRCK | ⚠ **PB9 is shared with UART4_TX**: used as LRCK while audio is active, returned to UART4 when idle |
+| PD3 / PB9 | I2S2_CK / I2S2_WS | BCLK / LRCK | PB9 is dedicated to LRCK (the ESP32 UART moved to UART8, no sharing) |
 | PB15 / PC2 | I2S2_SDO / I2S2_SDI | DIN / DOUT | playback PB15→DIN; recording DOUT→PC2 |
 | 5V / GND | — | VCC / GND | module uses external 5V; a speaker must be connected |
 
@@ -39,7 +39,7 @@ Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`
 
 | STM32 | Alternate | To ESP32 | Notes |
 | --- | --- | --- | --- |
-| PB9 / PB8 | UART4_TX / UART4_RX | GPIO22 / GPIO1 | Control/uplink, 921600 8N1, no flow control; ⚠ **PB9 is shared with I2S2_WS (LRCK)**, used as LRCK while audio is active |
+| PE1 / PE0 | UART8_TX / UART8_RX | GPIO22 / GPIO1 | Control/uplink (fallback channel), 921600 8N1, no flow control; moved from PB9/PB8 on 2026-12-17 (PB9 now dedicated to ES8311 LRCK) |
 | PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | GPIO18 / GPIO23 / GPIO19 | Bulk data, STM32 master / ESP32 slave (SCK / MOSI / MISO) |
 | PC5 | GPIO (software CS) | GPIO4 | Chip select (CS), software-controlled |
 | PC0 | GPIO (input) | GPIO21 (READY) | ESP32 ready indicator |
@@ -85,7 +85,7 @@ probe-rs reset    $P                            # ⚠ must reset after download,
 | Files | Real | TF-card directory browse / select / sort / delete; "Bluetooth receive" session relies on the ESP32 link |
 | Notes | Real | Saves / reads text in TF card `/YMGUI/NOTE/*.txt` |
 | Settings | Real | Brightness / theme / translucency persisted; WiFi & BT switches follow ESP32 `$RD` feedback (relies on ESP32 link) |
-| Weather | Real (needs ESP32) | Multi-city weather fetched via UART4 from the ESP32 |
+| Weather | Real (needs ESP32) | Multi-city weather fetched via the ESP32 link (SPI1, UART8 fallback) |
 | Clock | Real | Stopwatch timing driven by the system tick |
 | Calculator | Real | Local four-function arithmetic |
 | Tasks | UI demo | 5 built-in sample tasks + local check/add (not persisted) |
@@ -96,7 +96,7 @@ probe-rs reset    $P                            # ⚠ must reset after download,
 | Camera | UI demo | Mock viewfinder, camera not used |
 | Browser | UI demo | Demo page, web pages are not loaded |
 - **Chinese IME**: pinyin → candidates → commit (7291 single chars + 47280 phrases; the phrase dictionary resides in external Flash with a zero-RAM index, but **must be provisioned first**, otherwise it falls back to single-character candidates).
-- **Time / Weather**: fetched via ESP32 (UART4) as NTP time + weather, shown in the status bar and the Weather app.
+- **Time / Weather**: NTP time + weather fetched via the ESP32 link, shown in the status bar and the Weather app.
 - **Bluetooth file receive**: phone SPP → ESP32 → SPI1 → board TF card → gallery (the File Manager "Bluetooth receive" category has a progress bar).
 - **Music / Recorder**: via ES8311 (I2S2 TX DMA playback / I2S2 master-receive recording).
 - **Image gallery**: TF-card BMP/JPEG → RGB565 → written to W25Q128 → XIP zero-RAM display; photo scaling uses bilinear interpolation.

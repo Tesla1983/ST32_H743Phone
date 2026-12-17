@@ -4,7 +4,7 @@
  *
  * 接收为什么用「中断 + 环形缓冲 + 主循环重组」而不是 DMA+IDLE：
  *   对端一帧只有 40~60 字节、10 秒一帧，**速率根本不是瓶颈**；
- *   而 UART4 的 DMA 要走 DMAMUX + 又要多占一路流控，为了这点数据量不值得。
+ *   而 UART8 的 DMA 要走 DMAMUX + 又要多占一路流控，为了这点数据量不值得。
  *   中断只做"读 RDR 塞环形缓冲"这一件事（几十个周期），解析全部放在主循环。
  * =========================================================================== */
 
@@ -799,22 +799,22 @@ static void run_selftest(void)
 int uart_link_init(uint32_t baud)
 {
     /* GPIO 与外设时钟**必须自己开**：厂商 usart.c 里的 HAL_UART_MspInit 只认 USART1，
-     * 给 UART4 调 HAL_UART_Init 时它一个脚都不会配（详见 uart_link.h 顶部）。 */
-    __HAL_RCC_GPIOB_CLK_ENABLE();
-    __HAL_RCC_UART4_CLK_ENABLE();
+     * 给 UART8 调 HAL_UART_Init 时它一个脚都不会配（详见 uart_link.h 顶部）。 */
+    __HAL_RCC_GPIOE_CLK_ENABLE();
+    __HAL_RCC_UART8_CLK_ENABLE();
 
     GPIO_InitTypeDef g;
-    g.Pin       = GPIO_PIN_9;                 /* PB9 = UART4_TX（→ 对端命令口 RX） */
+    g.Pin       = GPIO_PIN_1;                 /* PE1 = UART8_TX（→ 对端命令口 RX） */
     g.Mode      = GPIO_MODE_AF_PP;
     g.Pull      = GPIO_PULLUP;
     g.Speed     = GPIO_SPEED_FREQ_HIGH;
-    g.Alternate = GPIO_AF8_UART4;             /* ⚠ PB8/PB9 的 UART4 是 AF8，不是 AF7 */
-    HAL_GPIO_Init(GPIOB, &g);
+    g.Alternate = GPIO_AF8_UART8;             /* PE0/PE1 的 UART8 是 AF8 */
+    HAL_GPIO_Init(GPIOE, &g);
 
-    g.Pin       = GPIO_PIN_8;                 /* PB8 = UART4_RX（← 对端帧口 TX） */
-    HAL_GPIO_Init(GPIOB, &g);
+    g.Pin       = GPIO_PIN_0;                 /* PE0 = UART8_RX（← 对端帧口 TX） */
+    HAL_GPIO_Init(GPIOE, &g);
 
-    s_hu.Instance        = UART4;
+    s_hu.Instance        = UART8;
     s_hu.Init.BaudRate   = baud;
     s_hu.Init.WordLength = UART_WORDLENGTH_8B;
     s_hu.Init.StopBits   = UART_STOPBITS_1;
@@ -832,11 +832,11 @@ int uart_link_init(uint32_t baud)
     /* 开 RXNE 中断。⚠ 不开 HAL 的 IT 接收（HAL_UART_Receive_IT），
      * 因为收完的回调被厂商代码占了（见头文件说明）—— 这里只开中断位，
      * 字节由我们自己的 ISR 直接读。 */
-    UART4->CR1 |= USART_CR1_RXNEIE_RXFNEIE;
-    UART4->CR3 |= USART_CR3_EIE;              /* 帧/噪声/溢出错误也要报，用来查波特率 */
+    UART8->CR1 |= USART_CR1_RXNEIE_RXFNEIE;
+    UART8->CR3 |= USART_CR3_EIE;              /* 帧/噪声/溢出错误也要报，用来查波特率 */
 
-    HAL_NVIC_SetPriority(UART4_IRQn, 2, 0);   /* 比 SDMMC1(见 sd_card.c) 更急一点 */
-    HAL_NVIC_EnableIRQ(UART4_IRQn);           /* UART4_IRQn = 52（见 startup_gcc.s） */
+    HAL_NVIC_SetPriority(UART8_IRQn, 2, 0);   /* 比 SDMMC1(见 sd_card.c) 更急一点 */
+    HAL_NVIC_EnableIRQ(UART8_IRQn);           /* UART8_IRQn = 83（见 startup_gcc.s 第十次开槽） */
 
     g_uart_baud  = baud;
     g_uart_rc    = 0;
@@ -1179,9 +1179,9 @@ static void cmd_tick(uint32_t now_ms)
 
 /* ====================== 中断 ====================== */
 
-void UART4_IRQHandler(void)
+void UART8_IRQHandler(void)
 {
-    USART_TypeDef* u = UART4;
+    USART_TypeDef* u = UART8;
     uint32_t guard = 0;
 
     /* 迭代上限：真出现"标志清不掉"的意外时宁可退出中断让主循环继续跑，
@@ -1340,11 +1340,11 @@ int uart_link_send(const char* text)
     int n = 0;
     for (const char* p = text; *p != 0; ++p)
     {
-        while ((UART4->ISR & USART_ISR_TXE_TXFNF) == 0u) { }
-        UART4->TDR = (uint8_t)*p;
+        while ((UART8->ISR & USART_ISR_TXE_TXFNF) == 0u) { }
+        UART8->TDR = (uint8_t)*p;
         ++n;
     }
-    while ((UART4->ISR & USART_ISR_TC) == 0u) { }
+    while ((UART8->ISR & USART_ISR_TC) == 0u) { }
     return n;
 }
 

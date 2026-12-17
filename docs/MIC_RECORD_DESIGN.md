@@ -46,7 +46,7 @@ WAV 落卡并自检合格 / 录音机 App 已接真实数据），**唯一未闭
 | SDA | PB7 | I2C1_SDA (AF4) | P1-20 | 已接（⚠ 与 SCL 曾交叉，见开发日志） |
 | MCLK | PC6 | I2S2_MCK (AF5) | P1-45 | 已接（**录音也靠它**：无 MCLK ⇒ ADC 无时钟） |
 | SCLK | PD3 | I2S2_CK (AF5) | P1-27 | 已接 |
-| LRCK | PB9 | I2S2_WS (AF5) | P1-18 | 已接（代价：UART4 回退作废） |
+| LRCK | PB9 | I2S2_WS (AF5) | P1-18 | 已接；PB9 专归 LRCK（ESP32 串口 2026-12-17 已迁 UART8 PE1/PE0） |
 | **DIN**（模块输入） | PB15 | I2S2_SDO (AF5) | P2-37 | 已接（放音数据） |
 | **DOUT**（模块输出） | **PC2** | **I2S2_SDI (AF5)** | **P2-9** | ★ **本次接通**（录音数据） |
 | 5V / GND | — | — | P1-3/4、P1-1/2 | 已接（模块**要 5V**，给 NS4150B 供电） |
@@ -270,7 +270,7 @@ python tools/rec_check.py            # 见 §9.3 要实现的内容
 | 内存 | DTCM 持平（⚠ heap0 余量本就是瓶颈，见 §6.1） | SRAM1 77%、SRAM2 54% |
 | FLASH | 1 673 068 B（79.78%） | 距 2 MB 还有 ~410 KB |
 | 中英双语 | App 文案用中文字面量（可被 `phone_lang.c` 翻译表命中）；引擎侧状态串为中文（与 `BoardBt_StatusText` 同惯例） | — |
-| UART4 回退 | **无新增代价** | PB9 早已被 I2S2_WS 占用；录音不额外借脚 |
+| 串口回退（UART8） | **无新增代价** | 2026-12-17 已从 UART4(PB9/PB8) 迁到 UART8(PE1/PE0)；录音不涉及借用 |
 
 ---
 

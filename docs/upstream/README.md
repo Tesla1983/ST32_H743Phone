@@ -352,3 +352,32 @@ if (!img->use_key) {
 | 主仓库影响 | 主固件源码/构建零改动；哈希闸门仍 **2/2 PASS**；`firmware/` 与旧 `build-dongle/` 本地产物已清掉；全仓检索无 `rng_dongle` 残留引用；`_dongle_sample.bin`（本地取样产物、历史忽略项）未动 |
 
 后续：新仓库无 GitHub 远端；需推远端时在 `E:/ymgui-rng-dongle` 加 remote 即可。RNG 协议实现已独立一份，若改协议需两边同步或在此仓库升版本。
+
+
+---
+
+## 十五、ESP32 串口迁 UART8，根治 PB9 与 ES8311 LRCK 复用（2026-12-17）
+
+**问题**：ESP32 回退串口用 UART4（PB9=TX / PB8=RX），而 ES8311 的 I2S2_WS（LRCK）也只有 PB9 可用；两者同一根脚不同 AF，只能「放音借脚、停声还脚」，放音期间 UART4 发送作废。
+
+**改动**（新板接线 + 固件一起改）：
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| ESP32 串口 | UART4：PB9(TX)→GPIO22、PB8(RX)←GPIO1 | **UART8：PE1(TX)→GPIO22、PE0(RX)←GPIO1**（PE0/PE1=摄像头 DCMI_D2/D3，未插即空闲，AF8） |
+| ES8311 LRCK | PB9 与 UART4 借用轮换 | **PB9 专归 I2S2_WS**（AF5），不再归还 |
+| 中断 | UART4_IRQHandler（IRQ52） | **UART8_IRQHandler（IRQ83，向量表第十次开槽：IRQ72..120 拆 11+1+37）** |
+| audio_out.c | `i2s_gpio_release()` 把 PB9 还原 UART4_TX | 删除归还逻辑，PB9 仅由 `i2s_gpio_init()` 配为 I2S2_WS |
+
+**同步**：`src/uart_link.{c,h}`、`src/startup_gcc.s`、`src/audio_out.{c,h}`、`src/audio_test.c`、`src/main.c` 注释、`src/spi_link.h` 注释；`README.md`/`README_EN.md` 接线表、`docs/ESP32_LINK_PROTOCOL.md`、`docs/HEADER_PINOUT.md`、`docs/MIC_RECORD_DESIGN.md`、`docs/IMPROVEMENT_BACKLOG.md`；`tools/tx_burst.py`（改 PE1/PE0 + UART8 基址/AFRL）、`tools/esp_log_watch.py` 判据文案。
+
+**验证**（固件 bin `c5a5aea7…` / elf `0ce15a70…`，text 1,693,228（−104 B）、FLASH 1,697,724 B（80.95%））：
+
+- 上板 `g_uart_rc=0`、`g_uart_baud=921600`、`g_shell_rc=0`、`g_fault=0`、`g_boot_magic` 正常；
+- SWD 读 GPIOE `MODER=0xaaaabfaa`、`AFRL=0xc000c988` ⇒ PE0/PE1 均 AF8（UART8）；
+- `g_cmd_req=1` → `g_cmd_tx 0→1`、`g_uart_err_fe=0` ⇒ UART8 发送路径通；
+- UI 播音乐：`g_ao_playing=1`、`g_ao_rc=0`，GPIOB `AFRH` 读出 PB9=AF5(I2S2_WS)；
+- 宿主 `host_check/ci_check_host.sh`：selftest 0 失败、13/13 raw565 两遍逐字节一致；
+- 哈希闸门 2/2 PASS；CI 两个 job success。
+
+⚠ 旧板若仍按 PB9/PB8 接串口线，新固件的 UART 回退通道不通（SPI1 主链路 PA5/PA7/PB4/PC5/PC0 不变，不受影响）；新板按 README 表改接 PE1/PE0。

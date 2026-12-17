@@ -62,7 +62,10 @@ __Vectors:
      * 拆成 15 + 1 + 21 + 1 + 2 + 1 + 8 + 1 + 2 + 1 + 1 + 1 + 16 + 1 + 49 + 1 + 28 = 150，顺序不能错：位置由 CMSIS 的 IRQn 决定。
      * 2026-11-01（第八次）为 USART1 开槽：RNG 命令接收需要 RX 中断（见 rng_service.c）。
      *   USART1_IRQn = 37，原先落在 IRQ16..IRQ39 的 Default_Handler 里，一收到字节就死循环冻结内核。
-     *   现拆 IRQ16..IRQ36(21) + IRQ37(USART1) + IRQ38..IRQ39(2)。 */
+     *   现拆 IRQ16..IRQ36(21) + IRQ37(USART1) + IRQ38..IRQ39(2)。
+     * 2026-12-17（第十次）为 UART8 开槽：ESP32 串口从 UART4(PB9/PB8) 迁到 UART8(PE1/PE0)，
+     *   消除 PB9 与 ES8311 I2S2_WS(LRCK) 的复用（见 uart_link.c）。
+     *   UART8_IRQn = 83，IRQ72..IRQ120(49) 拆成 IRQ72..82(11) + IRQ83(UART8) + IRQ84..120(37)。 */
     .rept  15                           /* IRQ0..IRQ14 */
     .word  Default_Handler
     .endr
@@ -90,8 +93,12 @@ __Vectors:
     .rept  16                           /* IRQ55..IRQ70 */
     .word  Default_Handler
     .endr
-    .word  USART6_IRQHandler            /* IRQ71 = USART6（已改 UART4，槽位保留备用） */
-    .rept  49                           /* IRQ72..IRQ120 */
+    .word  USART6_IRQHandler            /* IRQ71 = USART6（槽位保留备用；上行已迁 UART8） */
+    .rept  11                           /* IRQ72..IRQ82 */
+    .word  Default_Handler
+    .endr
+    .word  UART8_IRQHandler             /* IRQ83 = UART8（ESP32 串口链路 PE1/PE0，见 uart_link.c） */
+    .rept  37                           /* IRQ84..IRQ120 */
     .word  Default_Handler
     .endr
     .word  JPEG_IRQHandler              /* IRQ121 = JPEG（见 img_store.c 的 import_jpeg） */
@@ -165,11 +172,15 @@ Default_Handler:
 .weak SDMMC1_IRQHandler
 .thumb_set SDMMC1_IRQHandler, Default_Handler
 
-/* UART4（IRQ52）：强定义在 src/uart_link.c，同样给弱别名兜底。 */
+/* UART4（IRQ52）：上行链路 2026-12-17 已迁 UART8，槽位保留备用（弱别名兜底）。 */
 .weak UART4_IRQHandler
 .thumb_set UART4_IRQHandler, Default_Handler
 
-/* USART6（IRQ71）：上行链路已改用 UART4，此槽位保留备用（弱别名兜底）。 */
+/* UART8（IRQ83）：ESP32 串口链路（PE1/PE0），强定义在 src/uart_link.c。 */
+.weak UART8_IRQHandler
+.thumb_set UART8_IRQHandler, Default_Handler
+
+/* USART6（IRQ71）：上行链路已改 UART8，此槽位保留备用（弱别名兜底）。 */
 .weak USART6_IRQHandler
 .thumb_set USART6_IRQHandler, Default_Handler
 
