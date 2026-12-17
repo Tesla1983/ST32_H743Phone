@@ -40,8 +40,8 @@
 | STM32 | 复用 | 接 ESP32 | 说明 |
 | --- | --- | --- | --- |
 | PB9 / PB8 | UART4_TX / UART4_RX | GPIO22 / GPIO1 | 控制 / 上行链路，921600 8N1，无流控；⚠ **PB9 与 I2S2_WS(LRCK) 复用**，音频激活时让给 LRCK |
-| PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | SCK / MOSI / MISO | 批量数据，STM32 主 / ESP32 从 |
-| PC5 | GPIO（软件 CS） | CS | 片选，软件控制 |
+| PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | GPIO18 / GPIO23 / GPIO19 | 批量数据，STM32 主 / ESP32 从（SCK / MOSI / MISO） |
+| PC5 | GPIO（软件 CS） | GPIO4 | 片选 CS，软件控制 |
 | PC0 | GPIO（输入） | GPIO21（READY） | ESP32 就绪指示 |
 
 完整排针对照见 [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md)。

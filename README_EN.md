@@ -40,8 +40,8 @@ Project details are in [`docs/`](docs/) (pin-header map [`docs/HEADER_PINOUT.md`
 | STM32 | Alternate | To ESP32 | Notes |
 | --- | --- | --- | --- |
 | PB9 / PB8 | UART4_TX / UART4_RX | GPIO22 / GPIO1 | Control/uplink, 921600 8N1, no flow control; ⚠ **PB9 is shared with I2S2_WS (LRCK)**, used as LRCK while audio is active |
-| PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | SCK / MOSI / MISO | Bulk data, STM32 master / ESP32 slave |
-| PC5 | GPIO (software CS) | CS | Chip select, software-controlled |
+| PA5 / PA7 / PB4 | SPI1_SCK / SPI1_MOSI / SPI1_MISO | GPIO18 / GPIO23 / GPIO19 | Bulk data, STM32 master / ESP32 slave (SCK / MOSI / MISO) |
+| PC5 | GPIO (software CS) | GPIO4 | Chip select (CS), software-controlled |
 | PC0 | GPIO (input) | GPIO21 (READY) | ESP32 ready indicator |
 
 The full pin-header map is in [`docs/HEADER_PINOUT.md`](docs/HEADER_PINOUT.md).
