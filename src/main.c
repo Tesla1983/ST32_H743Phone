@@ -1020,9 +1020,19 @@ int main(void)
          * 不改 qspi_write_begin/prog 主写路径；位置同灌库/导入：渲染之前。 */
         if (g_qspi_sus_probe != 0u)
         {
-            uint32_t sus_mode = g_qspi_sus_probe;
-            g_qspi_sus_probe = 0u;
-            (void)qspi_suspend_probe(sus_mode);
+            /* 主机检查与消费之间仍可能启动导入：固件侧再查一次。
+             * 忙时保留请求（不吞掉），等图库/写路径空闲后的拍再执行。 */
+            if ((g_img_busy == 0u) && (g_img_test == 0u) &&
+                (qspi_split_write_busy() == 0))
+            {
+                uint32_t sus_mode = g_qspi_sus_probe;
+                g_qspi_sus_probe = 0u;
+                (void)qspi_suspend_probe(sus_mode);
+            }
+            else
+            {
+                g_qspi_sus_defer_cnt++;
+            }
         }
 
         /* 图库导入 / XIP 探针（写 g_img_test 触发，跑完自动清 0）。
@@ -1033,6 +1043,13 @@ int main(void)
         /* 写文件夹具：把 PC 侧的测试图分片送进 TF 卡（见 img_store.h 的 g_img_mk）。
          * 它不碰 QSPI，所以不必放在渲染之前 —— 但挨着放便于一眼看清顺序。 */
         { PERF_T0(); img_store_mk_poll(); PERF_T1(PERF_SVC_IMG_MK); }
+
+        /* P1 QSPI 不擦除页编程专项（SWD 触发，专用回环扇区，结束恢复全 FF）。 */
+        if ((g_qspi_wr_test_req != 0u) && (g_img_busy == 0u) &&
+            (g_img_test == 0u) && (qspi_split_write_busy() == 0))
+        {
+            qspi_write_mode_poll();
+        }
 
         /* P1-D 用户数据验收钩子：只在 SWD 写 g_db_test 非 0 时执行一次，常态 1 次判断。 */
         user_store_poll();

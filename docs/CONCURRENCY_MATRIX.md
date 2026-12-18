@@ -2,7 +2,8 @@
 
 对应第三轮评审的"四重并发验收"补齐项。下列用例均在当时的固件
 （bin `525ac2e5…` / FLASH 1,714,376 B）上板实测，硬件为 STM32H743VIT6 小板 +
-W25Q128 XIP + TF 卡 + ES8311 + ESP32-S3（WiFi/SPI 上行，ESP-IDF v6.1）。
+W25Q128 XIP + TF 卡 + ES8311 + 经典 ESP32-D0WD-V3（WiFi/SPI 上行，ESP-IDF v6.1；
+不是 ESP32-S3，实际 STA MAC `C0:49:EF:B4:3F:BC`）。
 其后固件变更与回归结论见 §4。
 
 ## 1. 测试矩阵与结果
@@ -79,3 +80,17 @@ P2 探测钩子与"页编程可达则不擦除"判据合入后，对受影响的
 因待写扇区都含旧数据、确实需要擦除），诊断量 `g_qspi_wr_ms_erase_max=47 ms` /
 `prog_max=7 ms` 与 P1-C 基线一致；导入窗口 WARN 2 的口径不变，治理取舍见
 `docs/QSPI_ERASE_SUSPEND_PLAN.md`。
+
+## 5. R6 状态保护整改后的最终回归（bin `1bca5116…` / FLASH 1,717,040 B）
+
+| 用例 | 结果 |
+|---|---|
+| 固件侧忙时延迟消费 | PASS：`g_img_busy=1` 期间 `cnt_delta=0`、`defer_delta=87`、请求保留；清 busy 后 `cnt_delta=1`、请求归零、rc=0 |
+| `qspi_suspend_probe.py --repeat 1`（最终固件） | PASS：pattern_ok=1、SR2.SUS=1、resume_seen=1、最终 BUSY/SUS=0、XIP 2µs 零失配、整扇全 FF |
+| `qspi_suspend_probe.py --inject-fault` | PASS：模拟挂起后 enter_mmap 失败仍 Resume 并收敛状态，保留 rc=16（整改期间共 3 次） |
+| `qspi_write_mode_check.py` | PASS：noerase_delta=1、erase_delta=3、bad=0、fault=0 |
+| `img_slice_check.py` | PASS：16 切片、slice_ms_max=52 ms、tick_max=54 ms、像素失配 0、重复导入 rc=17 |
+| `jpeg_check.py` | PASS：240×180/284×230 误差 3.51/3.61，平坦区超差 0；640×480 拒收 rc=7 |
+| `loop_concurrency_check.py --jpg --w 284 --h 230 --no-bt` | PASS（0 失败）：85 切片、音频三类欠载 0、触摸 0→1、fault/shell_rc=0；tick_max=54 ms、over20=36（仍为 P2 WARN） |
+| `verify_board_image.py` | PASS：机内 1,717,040 B 与本地 bin 全量一致 |
+| 尺寸 / 哈希 / 宿主 / 语言键 | PASS：FLASH 81.87%、heap0 37,520 B；哈希 2/2；宿主 13/13；语言键无缺失 |

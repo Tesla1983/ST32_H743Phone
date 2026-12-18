@@ -136,6 +136,11 @@ volatile uint32_t g_qspi_sus_erase_ff  = 0;
 volatile uint32_t g_qspi_sus_pre_ff    = 0;
 volatile uint32_t g_qspi_sus_addr      = 0;
 volatile uint32_t g_qspi_sus_mode      = 0;
+volatile uint32_t g_qspi_sus_resume_seen = 0; /* 0x7A 后 SR1.BUSY 曾置位 = 1 */
+volatile uint32_t g_qspi_sus_final_sus  = 0; /* 清理后 SR2.SUS，必须为 0 */
+volatile uint32_t g_qspi_sus_final_busy = 0xFFu; /* 清理后 SR1.BUSY，必须为 0 */
+volatile uint32_t g_qspi_sus_pattern_ok = 0; /* 擦前已知图案编程/读回均正确 = 1 */
+volatile uint32_t g_qspi_sus_defer_cnt  = 0; /* 因写路径忙而延迟消费的次数 */
 
 static uint32_t qspi_cyc_ms(uint32_t cyc)
 {
@@ -653,16 +658,16 @@ int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len)
     if ((buf == NULL) || (len == 0u) || (len > SECTOR_SIZE) ||
         (addr + len > QSPI_XIP_SIZE))
     {
-        return QSPI_ERR_PARAM;
+        return -QSPI_ERR_PARAM;
     }
     if (((addr % SECTOR_SIZE) + len) > SECTOR_SIZE)
     {
-        return QSPI_ERR_PARAM;          /* 跨扇区：调用方应拆成两次 */
+        return -QSPI_ERR_PARAM;         /* 跨扇区：调用方应拆成两次 */
     }
-    if (s_split_busy != 0u) { return QSPI_ERR_STATE; }
+    if (s_split_busy != 0u) { return -QSPI_ERR_STATE; }
 
     rc = qspi_ensure_indirect();
-    if (rc != QSPI_OK) { return rc; }
+    if (rc != QSPI_OK) { return -rc; }
 
     sector = addr / SECTOR_SIZE;
     off    = addr % SECTOR_SIZE;
@@ -674,7 +679,7 @@ int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len)
         rc = qspi_read(s_sector, sector * SECTOR_SIZE, SECTOR_SIZE);
         rd_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
         if (rd_ms > g_qspi_wr_ms_read_max) { g_qspi_wr_ms_read_max = rd_ms; }
-        if (rc != QSPI_OK) { return rc; }
+        if (rc != QSPI_OK) { return -rc; }
         mode = qspi_sector_write_mode(s_sector, buf, 0u, SECTOR_SIZE);
     }
     else
@@ -682,7 +687,7 @@ int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len)
         rc = qspi_read(s_sector, sector * SECTOR_SIZE, SECTOR_SIZE);
         rd_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
         if (rd_ms > g_qspi_wr_ms_read_max) { g_qspi_wr_ms_read_max = rd_ms; }
-        if (rc != QSPI_OK) { return rc; }
+        if (rc != QSPI_OK) { return -rc; }
         mode = qspi_sector_write_mode(s_sector, buf, off, len);
         if (mode != 0u) { memcpy(s_sector + off, buf, len); }
     }
@@ -705,7 +710,7 @@ int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len)
     er_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
     g_qspi_wr_ms_erase_last = er_ms;
     if (er_ms > g_qspi_wr_ms_erase_max) { g_qspi_wr_ms_erase_max = er_ms; }
-    if (rc != QSPI_OK) { return rc; }
+    if (rc != QSPI_OK) { return -rc; }
 
     s_split_sector = sector;
     s_split_busy   = 1u;
@@ -717,15 +722,15 @@ int qspi_write_prog(void)
     uint32_t t0, pr_ms;
     int rc;
 
-    if (s_split_busy == 0u) { return QSPI_ERR_STATE; }
+    if (s_split_busy == 0u) { return -QSPI_ERR_STATE; }
     rc = qspi_ensure_indirect();
-    if (rc != QSPI_OK) { s_split_busy = 0u; return rc; }
+    if (rc != QSPI_OK) { s_split_busy = 0u; return -rc; }
 
     /* 老坑：刚做过大量 XIP 读就立刻间接命令会超时 ⇒ 退映射后先做一次小读探路 */
     {
         uint8_t probe;
         rc = qspi_read(&probe, s_split_sector * SECTOR_SIZE, 1u);
-        if (rc != QSPI_OK) { s_split_busy = 0u; return rc; }
+        if (rc != QSPI_OK) { s_split_busy = 0u; return -rc; }
     }
 
     t0 = DWT->CYCCNT;
@@ -734,7 +739,7 @@ int qspi_write_prog(void)
     g_qspi_wr_ms_prog_last = pr_ms;
     if (pr_ms > g_qspi_wr_ms_prog_max) { g_qspi_wr_ms_prog_max = pr_ms; }
     s_split_busy = 0u;
-    return rc;
+    return (rc == QSPI_OK) ? QSPI_OK : -rc;
 }
 
 void qspi_write_cancel(void)
@@ -753,7 +758,8 @@ void qspi_write_cancel(void)
  *     0x00FFF000 已被早期自检写过，不能写死）；擦完仍全空，无需备份写回；
  *   · 只有确认 SR1.BUSY 已落（挂起成功）才允许 enter_mmap + XIP 读，否则宁可
  *     等擦除自然完成，避免"芯片 BUSY 时恢复映射"把 CPU 卡死在 XIP 读上；
- *   · 任何出口都先 wait_busy 再 enter_mmap，保证主循环下一拍 XIP 可读。
+ *   · 任何出口都按 SR2.SUS 显式 Resume，并验证 BUSY 置位/清零、SUS 清零后进 mmap；
+ *   · s_split_busy 时必须拒绝探测，避免覆盖已锁存的 s_sector。
  * =========================================================================== */
 static void qspi_sus_us_delay(uint32_t us)
 {
@@ -762,21 +768,98 @@ static void qspi_sus_us_delay(uint32_t us)
     while ((DWT->CYCCNT - start) < span) { }
 }
 
+/* 状态读取必须能区分"通信失败"与真实值 0xFF，供异常恢复判定。 */
+static int qspi_read_status(uint8_t *sr1, uint8_t *sr2)
+{
+    return qspi_read_data(CMD_READ_SR1, 0u,
+                          (1u << 6) | (0u << 4) | (0u << 2) | (1u << 0),
+                          0u, sr1, 1u) == QSPI_OK
+         && qspi_read_data(CMD_READ_SR2, 0u,
+                          (1u << 6) | (0u << 4) | (0u << 2) | (1u << 0),
+                          0u, sr2, 1u) == QSPI_OK ? QSPI_OK : QSPI_ERR_COMM;
+}
+
+static void qspi_sus_record_cleanup_error(uint32_t code)
+{
+    if (g_qspi_sus_rc == 0u) { g_qspi_sus_rc = code; }
+}
+
+/* 所有出口共用：SUS=1 时必须显式 Resume，不能把 BUSY=0 当成已恢复。
+ * Resume 后先观察 BUSY 置位（证明命令被芯片接受），再等其清零并确认 SUS=0。 */
 static void qspi_sus_finish(void)
 {
-    (void)qspi_wait_busy();          /* 有上限，见 WAIT_BUSY_LOOPS */
-    (void)qspi_enter_mmap();
+    uint8_t sr1 = 0xFFu, sr2 = 0xFFu;
+    uint32_t guard = WAIT_FAST_LOOPS;
+    int rc = qspi_read_status(&sr1, &sr2);
+
+    if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(30u); }
+    else if ((sr2 & 0x80u) != 0u)
+    {
+        rc = qspi_send_cmd(CMD_ERASE_RESUME, 0u,
+                           (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
+        if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(31u); }
+        else
+        {
+            /* 先等 BUSY=1；W25Q128 从 Resume 到 BUSY 置位最多数 us。 */
+            do
+            {
+                rc = qspi_read_status(&sr1, &sr2);
+                if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(32u); break; }
+                if ((sr1 & 0x01u) != 0u) { g_qspi_sus_resume_seen = 1u; break; }
+                if (--guard == 0u) { qspi_sus_record_cleanup_error(33u); break; }
+            } while (1u);
+            if (rc == QSPI_OK && (g_qspi_sus_resume_seen != 0u))
+            {
+                rc = qspi_wait_busy();
+                if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(34u); }
+            }
+        }
+    }
+    else if ((sr1 & 0x01u) != 0u)
+    {
+        if (qspi_wait_busy() != QSPI_OK) { qspi_sus_record_cleanup_error(35u); }
+    }
+
+    /* 无论前面哪一步失败，都再读一次并记录最终状态；不能静默报成功。 */
+    if (qspi_read_status(&sr1, &sr2) != QSPI_OK)
+    {
+        qspi_sus_record_cleanup_error(36u);
+        g_qspi_sus_final_sus = 0xFFu;
+        g_qspi_sus_final_busy = 0xFFu;
+    }
+    else
+    {
+        g_qspi_sus_final_sus = (sr2 >> 7) & 1u;
+        g_qspi_sus_final_busy = (sr1 >> 0) & 1u;
+        if (((sr2 & 0x80u) != 0u) || ((sr1 & 0x01u) != 0u))
+        {
+            qspi_sus_record_cleanup_error(37u);
+        }
+    }
+    if (qspi_enter_mmap() != QSPI_OK) { qspi_sus_record_cleanup_error(38u); }
+}
+
+int qspi_split_write_busy(void)
+{
+    return (s_split_busy != 0u) ? 1 : 0;
 }
 
 int qspi_suspend_probe(uint32_t mode)
 {
-    uint8_t ref[64], now[64], sec[64];
+    uint8_t ref[64], now[64], sec[SECTOR_SIZE], pattern[64];
     uint32_t i, t0, probe_addr;
     uint8_t sr1, sr2;
     int rc;
 
+    /* QSPI 层最终互斥：不得覆盖分段写锁存的 s_sector。 */
+    if (s_split_busy != 0u) { g_qspi_sus_defer_cnt++; return QSPI_ERR_STATE; }
+
     g_qspi_sus_cnt++;
     g_qspi_sus_mode  = mode;
+    g_qspi_sus_resume_seen = 0;
+    g_qspi_sus_final_sus  = 0xFFu;
+    g_qspi_sus_final_busy = 0xFFu;
+    g_qspi_sus_pattern_ok = 0;
     g_qspi_sus_rc    = 0;
     g_qspi_sus_sr1   = 0;
     g_qspi_sus_sr2   = 0;
@@ -814,6 +897,28 @@ int qspi_suspend_probe(uint32_t mode)
         if (probe_addr == 0u) { g_qspi_sus_rc = 20u; goto out; }
     }
 
+    /* ②b 先编程已知图案：原扇区整扇全 FF，可直接页编程，无需擦除。
+     * 之后必须观察到擦前图案正确、擦后整扇全 FF，避免"本来全 FF"造成假通过。 */
+    for (i = 0u; i < sizeof(pattern); i++)
+    {
+        pattern[i] = (uint8_t)((i * 37u) ^ 0x5Au);
+    }
+    rc = qspi_write_nocheck(pattern, probe_addr + 0x100u, sizeof(pattern));
+    if (rc != QSPI_OK)
+    {
+        g_qspi_sus_rc = 25u;
+        (void)qspi_erase_sector(probe_addr / SECTOR_SIZE); /* 失败则尽量恢复全 FF */
+        goto out;
+    }
+    rc = qspi_read(sec, probe_addr + 0x100u, sizeof(pattern));
+    if ((rc != QSPI_OK) || (memcmp(sec, pattern, sizeof(pattern)) != 0))
+    {
+        g_qspi_sus_rc = 26u;
+        (void)qspi_erase_sector(probe_addr / SECTOR_SIZE);
+        goto out;
+    }
+    g_qspi_sus_pattern_ok = 1u;
+
     /* ③ 发起擦除：只发命令，绝不 qspi_wait_busy()（等了就还是一拍 47ms） */
     rc = qspi_send_cmd(CMD_WRITE_ENABLE, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 13u; goto out; }
@@ -821,16 +926,24 @@ int qspi_suspend_probe(uint32_t mode)
                        (0u << 6) | (ADDR_WIDTH_24BIT << 4) | (1u << 2) | (1u << 0), 0u);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 14u; goto out; }
 
-    /* ④ 立刻挂起，等 tSUS 后读状态 */
+    /* ④ 给擦除一点启动时间，再挂起；BUSY 必须先置位，75h 才会被接受。 */
+    qspi_sus_us_delay(100u);
     rc = qspi_send_cmd(CMD_ERASE_SUSPEND, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 15u; goto out; }
     qspi_sus_us_delay(30u);
-    sr1 = qspi_read_sr(1u);
-    sr2 = qspi_read_sr(2u);
+    rc = qspi_read_status(&sr1, &sr2);
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 27u; goto out; }
     g_qspi_sus_sr1 = sr1;
     g_qspi_sus_sr2 = sr2;
 
-    if ((sr1 & 0x01u) != 0u) { g_qspi_sus_rc = 12u; goto out; }  /* BUSY 未落 ⇒ 挂起失败 */
+    if (((sr1 & 0x01u) != 0u) || ((sr2 & 0x80u) == 0u))
+    {
+        g_qspi_sus_rc = 12u; goto out; /* BUSY 未落或 SUS 未置位 ⇒ 挂起失败 */
+    }
+
+    /* mode bit8：显式模拟"挂起后进入映射失败"，验证 out 清理仍会 Resume。
+     * 仅诊断钩子使用，不进入任何业务写路径。 */
+    if ((mode & 0x100u) != 0u) { g_qspi_sus_rc = 16u; goto out; }
 
     /* ⑤ 挂起期间恢复 XIP 并读 64B：这是"能否边擦边渲染"的关键证据 */
     rc = qspi_enter_mmap();
@@ -850,9 +963,24 @@ int qspi_suspend_probe(uint32_t mode)
     t0 = DWT->CYCCNT;
     rc = qspi_send_cmd(CMD_ERASE_RESUME, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 21u; goto out; }
+    {
+        uint32_t guard = WAIT_FAST_LOOPS;
+        do
+        {
+            rc = qspi_read_status(&sr1, &sr2);
+            if (rc != QSPI_OK) { g_qspi_sus_rc = 27u; goto out; }
+            if ((sr1 & 0x01u) != 0u) { g_qspi_sus_resume_seen = 1u; break; }
+            if (--guard == 0u) { g_qspi_sus_rc = 28u; goto out; }
+        } while (1u);
+    }
     rc = qspi_wait_busy();
     g_qspi_sus_resume_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 22u; goto out; }
+    if ((qspi_read_status(&sr1, &sr2) != QSPI_OK) || ((sr2 & 0x80u) != 0u))
+    {
+        g_qspi_sus_rc = 29u; goto out;
+    }
+    g_qspi_sus_final_sus = 0u;
     g_qspi_erase_cnt++;
 
     /* ⑦ 擦除结果 */
@@ -868,6 +996,124 @@ int qspi_suspend_probe(uint32_t mode)
 out:
     qspi_sus_finish();
     return (int)g_qspi_sus_rc;
+}
+
+/* ---- P1 专项：NOR 不擦除页编程 / 部分写保留（SWD 触发）----
+ * 只用阶段 4 的专用回环扇区 QSPI_VERIFY_LOOP_ADDR；复用 s_ind，不新增大缓冲。 */
+volatile uint32_t g_qspi_wr_test_req = 0;
+volatile uint32_t g_qspi_wr_test_rc = 0xFFFFFFFFu;
+volatile uint32_t g_qspi_wr_test_step = 0;
+volatile uint32_t g_qspi_wr_test_noerase = 0;
+volatile uint32_t g_qspi_wr_test_erase = 0;
+volatile uint32_t g_qspi_wr_test_bad = 0;
+volatile uint32_t g_qspi_wr_test_bad_off = 0;
+volatile uint32_t g_qspi_wr_test_bad_actual = 0;
+volatile uint32_t g_qspi_wr_test_bad_want = 0;
+static uint8_t qspi_wr_test_byte(uint32_t off, uint32_t final)
+{
+    if ((off >= 0x100u) && (off < 0x140u) && (final != 0u))
+    {
+        return (uint8_t)~((off - 0x100u) * 37u);
+    }
+    if ((off >= 0x100u) && (off < 0x180u)) { return (uint8_t)((off - 0x100u) * 37u); }
+    return 0xFFu;
+}
+
+static int qspi_wr_test_verify_ff(void)
+{
+    uint32_t off;
+    int rc = qspi_enter_mmap();
+    if (rc != QSPI_OK) { return rc; }
+    for (off = 0u; off < SECTOR_SIZE; off += VERIFY_CHUNK)
+    {
+        uint32_t i;
+        memcpy(s_ind, (const void *)(QSPI_XIP_BASE + QSPI_VERIFY_LOOP_ADDR + off), VERIFY_CHUNK);
+        for (i = 0u; i < VERIFY_CHUNK; i++)
+        {
+            if (s_ind[i] != 0xFFu) { qspi_exit_mmap(); return QSPI_ERR_COMM; }
+        }
+    }
+    return qspi_exit_mmap();
+}
+
+static int qspi_wr_test_verify(uint32_t final)
+{
+    uint32_t off;
+    int rc = qspi_enter_mmap();
+    if (rc != QSPI_OK) { return rc; }
+    for (off = 0u; off < SECTOR_SIZE; off += VERIFY_CHUNK)
+    {
+        uint32_t i;
+        memcpy(s_ind, (const void *)(QSPI_XIP_BASE + QSPI_VERIFY_LOOP_ADDR + off), VERIFY_CHUNK);
+        for (i = 0u; i < VERIFY_CHUNK; i++)
+        {
+            if (s_ind[i] != qspi_wr_test_byte(off + i, final))
+            {
+                g_qspi_wr_test_bad_off = off + i;
+                g_qspi_wr_test_bad_actual = s_ind[i];
+                g_qspi_wr_test_bad_want = qspi_wr_test_byte(off + i, final);
+                qspi_exit_mmap();
+                return QSPI_ERR_COMM;
+            }
+        }
+    }
+    return qspi_exit_mmap();
+}
+
+void qspi_write_mode_poll(void)
+{
+    uint8_t a[128], b[64];
+    uint32_t i, e0, n0;
+    int rc = QSPI_OK, q;
+
+    if (g_qspi_wr_test_req == 0u) { return; }
+    g_qspi_wr_test_req = 0u;
+    g_qspi_wr_test_rc = 0xFFFFFFFFu;
+    g_qspi_wr_test_step = 0;
+    g_qspi_wr_test_bad = 0;
+    g_qspi_wr_test_bad_off = 0xFFFFFFFFu;
+    g_qspi_wr_test_bad_actual = 0xFFFFFFFFu;
+    g_qspi_wr_test_bad_want = 0xFFFFFFFFu;
+    if (s_split_busy != 0u) { g_qspi_wr_test_rc = QSPI_ERR_STATE; return; }
+
+    for (i = 0u; i < sizeof(a); i++) { a[i] = (uint8_t)(i * 37u); }
+    for (i = 0u; i < sizeof(b); i++) { b[i] = (uint8_t)~a[i]; }
+
+    g_qspi_wr_test_step = 1;
+    rc = qspi_erase_sector(QSPI_VERIFY_LOOP_ADDR / SECTOR_SIZE);
+    if (rc != QSPI_OK) { goto out; }
+    rc = qspi_wr_test_verify_ff();
+    if (rc != QSPI_OK) { goto out; }
+    e0 = g_qspi_erase_cnt; n0 = g_qspi_wr_noerase_cnt;
+
+    g_qspi_wr_test_step = 2;
+    q = qspi_write_begin(a, QSPI_VERIFY_LOOP_ADDR + 0x100u, sizeof(a));
+    if (q < 0) { rc = -q; goto out; }
+    if (q != 0) { if (qspi_write_prog() != QSPI_OK) { rc = QSPI_ERR_COMM; goto out; } }
+    if ((g_qspi_erase_cnt != e0) || (g_qspi_wr_noerase_cnt != n0 + 1u)) { rc = QSPI_ERR_STATE; goto out; }
+    g_qspi_wr_test_noerase = g_qspi_wr_noerase_cnt;
+    rc = qspi_wr_test_verify(0u);
+    if (rc != QSPI_OK) { goto out; }
+
+    g_qspi_wr_test_step = 3;
+    q = qspi_write_begin(a, QSPI_VERIFY_LOOP_ADDR + 0x100u, sizeof(a));
+    if ((q != 0) || (g_qspi_wr_noerase_cnt != n0 + 1u) || (g_qspi_erase_cnt != e0)) { rc = QSPI_ERR_STATE; goto out; }
+
+    g_qspi_wr_test_step = 4;
+    q = qspi_write_begin(b, QSPI_VERIFY_LOOP_ADDR + 0x100u, sizeof(b));
+    if (q < 0) { rc = -q; goto out; }
+    if (q != 0) { if (qspi_write_prog() != QSPI_OK) { rc = QSPI_ERR_COMM; goto out; } }
+    if ((g_qspi_erase_cnt != e0 + 1u) || (g_qspi_wr_noerase_cnt != n0 + 1u)) { rc = QSPI_ERR_STATE; goto out; }
+    g_qspi_wr_test_erase = g_qspi_erase_cnt;
+    rc = qspi_wr_test_verify(1u);
+    if (rc == QSPI_OK) { rc = QSPI_OK; goto out; }
+
+out:
+    /* 测试扇区恢复全 FF，不给后续阶段 4 验收留下图案。 */
+    if (qspi_erase_sector(QSPI_VERIFY_LOOP_ADDR / SECTOR_SIZE) != QSPI_OK && rc == QSPI_OK) { rc = QSPI_ERR_COMM; }
+    g_qspi_wr_test_bad = (rc == QSPI_OK) ? 0u : 1u;
+    g_qspi_wr_test_rc = (rc == QSPI_OK) ? 0u : (uint32_t)rc;
+    if (qspi_enter_mmap() != QSPI_OK) { g_qspi_wr_test_rc = QSPI_ERR_COMM; }
 }
 
 /* ===================== memory-mapped（XIP）===================== */

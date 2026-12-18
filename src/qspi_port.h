@@ -98,8 +98,19 @@ int qspi_port_verify(void);
  * 只由 SWD 写 g_qspi_sus_probe 触发一次，从 0x00FFF000 往下扫 32 个扇区、
  * 选第一个整扇全 0xFF 的空闲扇区（实测最后扇区已被早期自检写过），
  * 验证：发擦除→挂起→SR2.SUS→挂起期间 XIP 读常量区→Resume→擦除完成。
- * 不改 qspi_write_begin/prog 现有写路径；结论决定是否需要把擦除分时化。 */
+ * 不改 qspi_write_begin/prog 现有写路径；结论决定是否需要把擦除分时化。
+ * mode bit8=1 时模拟挂起后进入映射失败，仅用于验证异常清理路径。 */
 int qspi_suspend_probe(uint32_t mode);
+/* 1 = 已擦除/已锁存扇区、等待 qspi_write_prog()；探测不得覆盖 s_sector。 */
+int qspi_split_write_busy(void);
+/* SWD 写 g_qspi_wr_test_req=1：专用扇区验证页编程/擦除分支，结束恢复全 FF。 */
+void qspi_write_mode_poll(void);
+extern volatile uint32_t g_qspi_wr_test_req;
+extern volatile uint32_t g_qspi_wr_test_rc;    /* 0=全通过，0xFFFFFFFF=未运行 */
+extern volatile uint32_t g_qspi_wr_test_step;
+extern volatile uint32_t g_qspi_wr_test_noerase;
+extern volatile uint32_t g_qspi_wr_test_erase;
+extern volatile uint32_t g_qspi_wr_test_bad;
 
 /* ---- 供 SWD 阅读的量 ---- */
 extern volatile uint32_t g_qspi_sus_probe;      /* 写 1 触发一次探测，跑完自动清 0 */
@@ -110,10 +121,15 @@ extern volatile uint32_t g_qspi_sus_sr2;        /* 挂起后 SR2（期望 SUS=1�
 extern volatile uint32_t g_qspi_sus_xip_bad;    /* 挂起期间 XIP 读与 indirect 参考值的失配字节数 */
 extern volatile uint32_t g_qspi_sus_xip_us;     /* 挂起期间 XIP 读 64B 耗时（us） */
 extern volatile uint32_t g_qspi_sus_resume_ms;  /* 0x7A 后等擦除完成的耗时 */
-extern volatile uint32_t g_qspi_sus_erase_ff;   /* Resume 后扇区前 64B 全 0xFF = 1 */
+extern volatile uint32_t g_qspi_sus_erase_ff;   /* Resume 后整扇 4KB 全 0xFF = 1 */
 extern volatile uint32_t g_qspi_sus_pre_ff;     /* 探测**前**选中扇区整扇全 0xFF = 1（否则拒擦，防破坏） */
 extern volatile uint32_t g_qspi_sus_addr;       /* 实际选中的探测扇区字节地址（0 = 未找到空闲扇区） */
 extern volatile uint32_t g_qspi_sus_mode;       /* 最近一次探测的 mode */
+extern volatile uint32_t g_qspi_sus_resume_seen; /* Resume 后 BUSY 曾置位 = 1 */
+extern volatile uint32_t g_qspi_sus_final_sus;   /* 清理后 SUS 位，必须为 0 */
+extern volatile uint32_t g_qspi_sus_final_busy;  /* 清理后 BUSY 位，必须为 0 */
+extern volatile uint32_t g_qspi_sus_pattern_ok;  /* 擦前已知图案写入/读回成功 = 1 */
+extern volatile uint32_t g_qspi_sus_defer_cnt;   /* 固件/QSPI 层因写忙拒绝次数 */
 
 extern volatile uint32_t g_qspi_rc;          /* qspi_port_init 返回值 */
 extern volatile uint32_t g_qspi_jedec;       /* 0x9F 三字节，期望 0x00EF4018 */

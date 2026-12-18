@@ -32,21 +32,27 @@ P1-C 已经把 4 KB 扇区写拆成"读-比对-擦除"拍与"页编程"拍，分
 4. 等 tSUS（30 µs）→ 读 SR1/SR2；
 5. **只有 SR1.BUSY 已落**（挂起成功）才 `qspi_enter_mmap()` 并 XIP 读 64 B 与参考值比对；
 6. `qspi_exit_mmap()` → `0x7A` Resume → `qspi_wait_busy()`，记录剩余擦除耗时；
-7. 读回扇区前 64 B 验证全 0xFF；任何出口统一 `qspi_wait_busy()` + `qspi_enter_mmap()`，
-   保证主循环下一拍 XIP 可读。
+7. 读回**整扇 4 KB**验证全 0xFF；任何出口统一按 SR2.SUS 决定是否显式 `0x7A`：
+   Resume 后必须观察到 BUSY 先置位再清零，最终 SUS=0/BUSY=0，最后恢复 mmap。
+   清理失败写 `g_qspi_sus_rc=30..38`，不静默覆盖原错误。
 
 安全约束见 `qspi_port.c` 探测函数头部注释。诊断量定义在 `src/qspi_port.h`
 （`g_qspi_sus_*`），验收脚本 `tools/qspi_suspend_probe.py`。
 
-⚠ 探测复用 `qspi_port.c` 的 `s_sector` 4 KB 缓冲来扫空闲扇区，因此**必须在图库空闲时
-触发**：脚本在写 `g_qspi_sus_probe` 前会等 `s_split_busy==0 && g_img_busy==0`，
-15 s 等不到就拒绝触发并明确报错，避免覆盖"已擦除待页编程"的扇区数据。
+⚠ 探测复用 `qspi_port.c` 的 `s_sector` 4 KB 缓冲来扫空闲扇区，因此采用**双层互斥**：
+脚本触发前等 `s_split_busy==0 && g_img_busy==0 && g_img_test==0`；主循环消费请求前再查
+`qspi_split_write_busy()==0 && g_img_busy==0 && g_img_test==0`，忙时保留请求并记
+`g_qspi_sus_defer_cnt`；`qspi_suspend_probe()` 内部最后拒绝 `s_split_busy!=0`。
+从而覆盖"主机检查后、固件消费前恰好启动导入"的竞态。
 
 ### 2.2 判据
 
-硬判据：`rc==0`、挂起后 `SR1.BUSY==0`、`xip_bad==0`、`erase_ff==1`、
-`g_fault==0`、`g_qspi_mm_ok==1`，且探测后 `g_loop_count` 仍在涨（XIP 读没卡死主循环）。
-`SR2.SUS`、`resume_ms`、`xip_us` 作证据，不作硬判据。
+硬判据：`rc==0`、`pattern_ok==1`、挂起后 `SR1.BUSY==0 && SR2.SUS==1`、
+`resume_seen==1`、最终 `BUSY==0 && SUS==0`、`xip_bad==0`、`erase_ff==1`、
+`g_fault==0`、`g_qspi_mm_ok==1`，且探测后 `g_loop_count` 仍在涨。
+选中空闲扇区后先编程/读回 64 B 已知图案，再擦除并验证整扇 4 KB 全 FF，
+排除"原本全 FF 导致假通过"。`--inject-fault` 用 mode bit8 模拟挂起后进入映射失败，
+要求原错误 16 保留且清理仍完成 Resume/BUSY/SUS 收敛。
 
 ## 3. 板上实测（3 次，PASS）
 
@@ -62,7 +68,9 @@ P1-C 已经把 4 KB 扇区写拆成"读-比对-擦除"拍与"页编程"拍，分
 - 0x7A Resume 能把擦除跑完（扇区全 0xFF），映射恢复、主循环继续、`g_fault=0`；
 - 第 3 次 `resume_ms=4` 是擦除时间波动/已空扇区提前完成，不影响结论。
 
-**结论 A：擦除挂起在本硬件与驱动下完全可行，且挂起期间可以正常渲染/触摸/读字模。**
+**结论 A：擦除挂起在本硬件与驱动下可行，且已验证挂起期间能正确读取字模常量。**
+⚠ 现有证据只覆盖一次 64 B XIP 读，**尚未证明跨主循环持续渲染与触摸**；
+后一句话须待分时 Resume 状态机的真实 UI/音频/触摸 A/B 实验后才能成立。
 
 **结论 B（关键）：单纯"发起擦除 → 挂起 → 下一拍 Resume"不能消除卡顿。**
 擦除是浮栅物理过程，挂起期间**不推进**；Resume 后仍需 42~43 ms 忙等，
@@ -133,5 +141,39 @@ python tools/loop_concurrency_check.py --jpg --w 284 --h 230 --no-bt
 python tools/img_slice_check.py
 ```
 
-> 探测会擦除一个**整扇全 0xFF 的空闲扇区**（实测选到 0xFFE000），
-> 擦完仍是全 0xFF，不改动 XIP 常量、图库索引与 TF 卡任何文件。
+> 探测会先在一个**整扇全 0xFF 的空闲扇区**（实测选到 0xFFE000）写入已知图案，
+> 再执行擦除挂起；成功后擦回全 0xFF，不改动 XIP 常量、图库索引与 TF 卡任何文件。
+
+## 8. 2026-12-18 评审整改（R6）
+
+### 8.1 P0 状态恢复与互斥
+
+- `qspi_sus_finish()` 改为显式状态机：读 SR1/SR2 → SUS=1 时发 `0x7A` →
+  观察 BUSY 置位 → 等 BUSY 清零 → 再确认 SUS=0 → 恢复 mmap。
+- 清理错误码 `30..38` 独立记录；原错误非 0 时保留原错误，避免异常出口被报成成功。
+- 主循环 + QSPI 层双层互斥，忙时延迟消费，不再依赖 Python 单侧检查。
+- 板上 `--inject-fault --repeat 2` PASS：模拟挂起后 `enter_mmap` 失败，
+  两次均保留 `rc=16`，`resume_seen=1`、最终 `BUSY=0/SUS=0`、`g_fault=0`。
+
+### 8.2 P0 严格状态验收
+
+正常路径 `--repeat 3` PASS：`pattern_ok=1`、挂起 `SR1=0x00/SR2=0x82`、
+`resume_seen=1`、最终 BUSY/SUS 均为 0、XIP 64 B 零失配、整扇 4 KB 全 FF。
+Resume 剩余擦除耗时实测 3/40/45 ms，仍说明挂起不缩短物理擦除时间。
+
+### 8.3 P1 不擦除页编程专项
+
+新增 `tools/qspi_write_mode_check.py` 与固件钩子 `qspi_write_mode_poll()`，
+仅使用专用扇区 `0x000FE000`，结束恢复全 FF。覆盖：
+
+| 用例 | 结果 |
+|---|---|
+| 空白扇区部分写 128 B | 命中 1 次 noerase，未擦除 |
+| 相同内容再次写入 | `qspi_write_begin()` 返回 0，计数不涨 |
+| 前 64 B 改为反码（0→1） | 恰好增加 1 次擦除 |
+| 未修改区域 | 整扇 XIP 读回保持原值 |
+| 收尾 | 恢复整扇全 FF |
+
+实测 PASS：`noerase_delta=1`、`erase_delta=3`（初始化 + 0→1 + 收尾）、`bad=0`、
+`g_fault=0`。专项初期曾因"第一次写入误用最终图案期望"失败；修正测试后通过，
+生产读写路径未为该测试保留任何试探性改动。

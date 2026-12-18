@@ -17,10 +17,10 @@ P2 体验项（预擦除/擦除挂起）。本脚本**先量后改**：不改主
 
 判据（硬）
 --------
-    g_qspi_sus_rc == 0；sr1.BUSY == 0；xip_bad == 0；erase_ff == 1；
-    探测后 g_fault == 0 且 g_loop_count 仍在涨（系统没被 XIP 读卡死）。
-    sr2.SUS 位、resume_ms、xip_us 作为证据打印，不作硬判据（不同 W25Q128
-    批次 SR2 位定义可能有差异，以挂起后 BUSY 落 + XIP 读正确为准）。
+    g_qspi_sus_rc == 0；挂起后 sr1.BUSY == 0 且 sr2.SUS == 1；
+    Resume 后 BUSY 曾置位、最终 BUSY == 0 且 SUS == 0；pattern_ok == 1；
+    xip_bad == 0；erase_ff == 1；探测后 g_fault == 0 且 g_loop_count 仍在涨。
+    目标扇区先编程并读回已知图案，再擦除验证整扇全 FF，排除假通过。
 """
 import sys
 import time
@@ -38,6 +38,8 @@ KEYS = [
     "g_qspi_sus_xip_bad", "g_qspi_sus_xip_us", "g_qspi_sus_resume_ms",
     "g_qspi_sus_erase_ff", "g_qspi_sus_pre_ff", "g_qspi_sus_mode",
     "g_qspi_sus_addr", "g_qspi_erase_cnt", "g_qspi_wr_ms_erase_max", "g_tick_ms_max",
+    "g_qspi_sus_resume_seen", "g_qspi_sus_final_sus", "g_qspi_sus_pattern_ok",
+    "g_qspi_sus_final_busy", "g_qspi_sus_defer_cnt",
     "g_fault", "g_loop_count", "g_qspi_mm_ok",
 ]
 
@@ -60,7 +62,7 @@ def show(tag, s):
              s["g_qspi_mm_ok"]))
 
 
-def one(idx, base):
+def one(idx, base, inject_fault=False):
     print("\n--- 第 %d 次探测 ---" % idx)
     # 防护：探测复用 qspi_port.c 的 s_sector 4KB 缓冲（扫空闲扇区时整扇读进去）。
     # 若图库导入正处于"扇区已擦除、待下一拍页编程"态（s_split_busy=1），或导入
@@ -74,7 +76,8 @@ def one(idx, base):
         print("  [FAIL] 15 s 内图库导入未结束（s_split_busy/g_img_busy 仍非 0），"
               "探测复用 s_sector 会覆盖待写数据，已拒绝触发")
         return False
-    bench.wr("g_qspi_sus_probe", [1])
+    # mode bit8 = 挂起后模拟 enter_mmap 失败；只用于验证异常清理路径。
+    bench.wr("g_qspi_sus_probe", [0x101 if inject_fault else 1])
     t0 = time.time()
     s = None
     while time.time() - t0 < 15.0:
@@ -90,12 +93,37 @@ def one(idx, base):
     show("结果", s)
 
     fails = []
+    if inject_fault:
+        if s["g_qspi_sus_rc"] != 16:
+            fails.append("故障注入后 rc=%d，期望保留原错误 16" % s["g_qspi_sus_rc"])
+        if s["g_qspi_sus_pattern_ok"] != 1:
+            fails.append("故障注入前已知图案未写入/读回成功")
+        # 异常出口直接走 cleanup，不执行正常路径的整扇读回；以 BUSY/SUS
+        # 收敛作为恢复证据，erase_ff 仅在正常路径验收。
+        if s["g_qspi_sus_resume_seen"] != 1 or s["g_qspi_sus_final_busy"] != 0 or s["g_qspi_sus_final_sus"] != 0:
+            fails.append("故障注入后异常清理未完成 Resume/BUSY/SUS 状态收敛")
+        if fails:
+            for f in fails:
+                print("  [FAIL] " + f)
+            return False
+        print("  [PASS] 挂起后异常出口仍 Resume，BUSY/SUS 已收敛，原错误码保留")
+        return True
     if s["g_qspi_sus_rc"] != 0:
         fails.append("rc=%d（阶段错误，见 qspi_port.c 探测函数）" % s["g_qspi_sus_rc"])
     if s["g_qspi_sus_pre_ff"] != 1:
         fails.append("pre_ff=0：末端 32 个候选扇区都非空，固件已拒擦（防破坏设计生效）")
+    if s["g_qspi_sus_pattern_ok"] != 1:
+        fails.append("pattern_ok=0：擦前已知图案未写入/读回成功")
     if (s["g_qspi_sus_sr1"] & 1) != 0:
         fails.append("挂起后 SR1.BUSY 仍为 1 ⇒ 75h 未生效")
+    if (s["g_qspi_sus_sr2"] & 0x80) == 0:
+        fails.append("挂起后 SR2.SUS != 1 ⇒ 75h 未被芯片接受")
+    if s["g_qspi_sus_resume_seen"] != 1:
+        fails.append("Resume 后 BUSY 未置位 ⇒ 7Ah 未被芯片接受")
+    if s["g_qspi_sus_final_busy"] != 0:
+        fails.append("清理后 BUSY != 0 ⇒ 擦除未完成/状态读取失败")
+    if s["g_qspi_sus_final_sus"] != 0:
+        fails.append("清理后 SUS != 0 ⇒ Flash 仍挂起")
     if s["g_qspi_sus_xip_bad"] != 0:
         fails.append("挂起期间 XIP 读 %d 字节失配" % s["g_qspi_sus_xip_bad"])
     if s["g_qspi_sus_erase_ff"] != 1:
@@ -111,11 +139,15 @@ def one(idx, base):
     if l2 <= l1:
         fails.append("g_loop_count 停滞（%d→%d），XIP 读把主循环卡住了" % (l1, l2))
 
-    print("证据：探测扇区 0x%06X，SR2.SUS(bit7)=%d，Resume 后擦除剩余耗时 %d ms，"
-          "挂起期间 XIP 读 64B 用时 %d us，探测拍 tick_max 增量=%d ms"
-          % (s["g_qspi_sus_addr"], 1 if (s["g_qspi_sus_sr2"] & 0x80) else 0,
-             s["g_qspi_sus_resume_ms"], s["g_qspi_sus_xip_us"],
-             s["g_tick_ms_max"] - base["g_tick_ms_max"]))
+    print("证据：探测扇区 0x%06X，pattern_ok=%d，挂起 SR2.SUS=%d，"
+          "Resume BUSY_seen=%d，最终 BUSY=%d/SUS=%d，剩余擦除 %d ms，"
+          "挂起期间 XIP 读 64B %d us，tick_max 增量=%d ms，defer=%d"
+          % (s["g_qspi_sus_addr"], s["g_qspi_sus_pattern_ok"],
+             1 if (s["g_qspi_sus_sr2"] & 0x80) else 0,
+             s["g_qspi_sus_resume_seen"], s["g_qspi_sus_final_busy"],
+             s["g_qspi_sus_final_sus"], s["g_qspi_sus_resume_ms"],
+             s["g_qspi_sus_xip_us"], s["g_tick_ms_max"] - base["g_tick_ms_max"],
+             s["g_qspi_sus_defer_cnt"]))
     if fails:
         for f in fails:
             print("  [FAIL] " + f)
@@ -126,13 +158,14 @@ def one(idx, base):
 
 def main():
     repeat = 1
+    inject_fault = "--inject-fault" in sys.argv
     if "--repeat" in sys.argv:
         repeat = int(sys.argv[sys.argv.index("--repeat") + 1])
     base = snap()
     show("基线", base)
     ok = True
     for i in range(1, repeat + 1):
-        if not one(i, base):
+        if not one(i, base, inject_fault):
             ok = False
         base = snap()
     print("\n==== %s（%d 次）====" % ("PASS" if ok else "FAIL", repeat))
