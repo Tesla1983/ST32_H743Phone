@@ -84,7 +84,7 @@ static void check_changed(GYOBJ obj, uint8 checked)
 	int id = task_index_of(obj);
 	if (id >= 0 && id < state.task_count)
 	{
-		if (BoardTasks_SetDone(id, checked ? 1 : 0) < 0)
+		if (BoardTasks_SetDoneAsync(id, checked ? 1 : 0) < 0)
 			PhoneUI_text_set(state.task_summary, "保存失败 · 卡不可写");
 	}
 	update_task_count();
@@ -125,7 +125,7 @@ static void on_add_task(GYOBJ btn)
 		snprintf(text, sizeof(text), "%s",
 				 task_fallback[state.task_count < TASK_MAX ? state.task_count : TASK_MAX - 1]);
 
-	int idx = BoardTasks_Add(text);
+	int idx = BoardTasks_AddAsync(text);
 	if (idx < 0 || idx >= TASK_MAX)
 	{
 		PhoneUI_text_set(state.task_summary, "添加失败 · 卡不可写");

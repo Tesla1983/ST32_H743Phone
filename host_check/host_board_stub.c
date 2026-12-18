@@ -785,3 +785,16 @@ void PhoneIME_RegisterSelfAvoiding(struct GYobj* root)
 {
     (void)root;
 }
+
+/* R6 Storage Service：宿主无 TF 卡，异步接口退化为同语义的内存桩。 */
+int BoardContacts_SaveAsync(int i, const char* name, const char* number)
+{ return BoardContacts_Save(i, name, number); }
+int BoardContacts_DeleteAsync(int i)
+{ return BoardContacts_Delete(i); }
+int BoardTasks_SetDoneAsync(int i, int done)
+{ return BoardTasks_SetDone(i, done); }
+int BoardTasks_AddAsync(const char* text)
+{ return BoardTasks_Add(text); }
+int BoardChat_AppendAsync(const char* peer, const char* text)
+{ return BoardChat_Append(peer, text); }
+int user_store_job_pending(void) { return 0; }

@@ -177,6 +177,14 @@ int  BoardTasks_Add(const char* text);
 int  BoardChat_Load(const char* peer, char* out, int n);
 int  BoardChat_Append(const char* peer, const char* text);
 
+/* R6 Storage Service：UI 优先用 Async 版本，内存立即生效、
+ * FatFs 事务由主循环 user_store_poll() 分阶段推进；返回值语义同上。 */
+int  BoardContacts_SaveAsync(int i, const char* name, const char* number);
+int  BoardContacts_DeleteAsync(int i);
+int  BoardTasks_SetDoneAsync(int i, int done);
+int  BoardTasks_AddAsync(const char* text);
+int  BoardChat_AppendAsync(const char* peer, const char* text);
+
 /* ---- 蓝牙收文件（P5，2026-10-10）----
  * 链路：手机 --(经典蓝牙 SPP)--> ESP32 --(SPI 从机)--> STM32 --(FatFs)--> TF 卡
  *                                                       --> 图库导入 --> 相册可见

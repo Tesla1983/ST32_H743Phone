@@ -105,5 +105,5 @@
 | R6-P0-4 | **分段写错误码契约统一** | `qspi_write_begin/prog()` 原实现返回正错误码、头文件却约定负错误码，调用方 `q<0` 会漏判；已统一错误返回负数，0/1 语义不变 | ✅ 已实施 |
 | R6-P2-1 | **修正测试硬件型号** | `CONCURRENCY_MATRIX.md` 的 ESP32-S3 改为实际经典 ESP32-D0WD-V3，并记录 STA MAC；与 ESP32 README 一致 | ✅ 已实施 |
 | R6-P1-2 | **真实物理断电恢复** | 仍需 USB 开关/继电器切断整板电源；现有 stage 注入 + 复位不能替代物理掉电 | ⏸ 待硬件 |
-| R6-P1-3 | **Storage Service 分阶段写** | 同步 FatFs 仍在 UI 回调；需先量最大回调耗时再设计主循环有限步骤，不引入 RTOS | ⏸ 待立项 |
+| R6-P1-3 | **Storage Service 分阶段写** | 先量得 UI 写操作最大 43.97 ms（TMP 写 15.3 / 改名 16.1 / 删 BAK 11.4 ms）；新增主循环 12 阶段有限状态机、4 槽异步提交、SRAM2 缓冲与同步 API 兼容；UI 改调 Async，内存立即生效、事务后台落盘。`tools/storage_service_check.py` 两轮 PASS：回调 2.77 ms、单阶段 10.2~12.1 ms、零失败、冷复位数据保持；原 `user_data_check.py` 全量 PASS。详见 `docs/STORAGE_SERVICE.md` | ✅ 已实施（2026-12-18） |
 | R6-P1-4 | **蓝牙 CRC 坏块定位** | 需记录坏块序号、期望/实际 CRC、重试次数与 SPI CS/READY 时序；现有重传保证完整但未零坏块 | ⏸ 待立项 |

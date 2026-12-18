@@ -94,3 +94,15 @@ P2 探测钩子与"页编程可达则不擦除"判据合入后，对受影响的
 | `loop_concurrency_check.py --jpg --w 284 --h 230 --no-bt` | PASS（0 失败）：85 切片、音频三类欠载 0、触摸 0→1、fault/shell_rc=0；tick_max=54 ms、over20=36（仍为 P2 WARN） |
 | `verify_board_image.py` | PASS：机内 1,717,040 B 与本地 bin 全量一致 |
 | 尺寸 / 哈希 / 宿主 / 语言键 | PASS：FLASH 81.87%、heap0 37,520 B；哈希 2/2；宿主 13/13；语言键无缺失 |
+
+## 6. Storage Service 后的最终回归（bin `17eefb7a…` / FLASH 1,722,696 B）
+
+| 用例 | 结果 |
+|---|---|
+| `tools/storage_service_check.py` | PASS ×2：UI 提交回调 2.77 ms、服务单阶段 10.2~12.1 ms、三个事务完成且零失败、冷复位后联系人/待办/会话均恢复 |
+| `tools/user_data_check.py` | PASS：正常写、stage=1/2/3 事务注入、BAK 回滚、坏 TMP、坏聊天、I/O 错误防覆盖全部保持 |
+| `host_check/ci_check_host.sh` | PASS：13/13 raw565 两遍逐字节一致 |
+| 尺寸预算 | PASS：FLASH 82.14%、heap0 37,376 B、SRAM2 103,800 B |
+
+Storage Service 只改用户数据写路径；图库/BT/音频并发结论沿用 §5，
+写入事务阶段从 UI 回调移入主循环后，回调最大耗时从 43.97 ms 降至 2.77 ms。

@@ -16,9 +16,23 @@
 #include "fatfs_port.h"
 #include "img_store.h"
 #include "ff.h"
+#include "stm32h7xx_hal.h"
 
 #include <stdio.h>
 #include <string.h>
+
+/* R6 测量：把公开 API 改名到 us_impl_*，文件末尾再包一层计时器。
+ * 文件内部的相互调用保留直连，避免重复计时；UI 经头文件看到的仍是原名。 */
+#define BoardContacts_Count  us_impl_BoardContacts_Count
+#define BoardContacts_Get    us_impl_BoardContacts_Get
+#define BoardContacts_Save   us_impl_BoardContacts_Save
+#define BoardContacts_Delete us_impl_BoardContacts_Delete
+#define BoardTasks_Count     us_impl_BoardTasks_Count
+#define BoardTasks_Get       us_impl_BoardTasks_Get
+#define BoardTasks_SetDone   us_impl_BoardTasks_SetDone
+#define BoardTasks_Add       us_impl_BoardTasks_Add
+#define BoardChat_Load       us_impl_BoardChat_Load
+#define BoardChat_Append     us_impl_BoardChat_Append
 
 /* ---- 诊断量（DTCM .bss；SWD 可读，见 user_store.h）---- */
 volatile uint32_t g_db_rc      = 0xFFFFFFFFu;
@@ -31,6 +45,37 @@ volatile uint32_t g_db_recover = 0;    /* 启动恢复提升/回滚次数 */
 volatile uint32_t g_db_inj_stage = 0;  /* 事务阶段注入：1/2/3 */
 volatile uint32_t g_db_inj_hit   = 0;  /* 命中阶段（非 0 时调用方不做自动重载） */
 volatile uint32_t g_db_inj_io    = 0;  /* 1=强制读路径返回 I/O 错误（测防覆盖） */
+
+/* R6 存储耗时诊断（us，DWT@400MHz）：UI 回调总耗时 + 事务各阶段。
+ * 阶段：0 mount/mkdir，1 TMP 写+sync+close，2 TMP 回读校验，
+ *       3 正式→BAK，4 TMP→正式，5 正式回读校验，6 删 BAK。 */
+volatile uint32_t g_db_perf_calls = 0;
+volatile uint32_t g_db_perf_last_us = 0;
+volatile uint32_t g_db_perf_max_us = 0;
+volatile uint32_t g_db_perf_over16 = 0;
+volatile uint32_t g_db_perf_over50 = 0;
+volatile uint32_t g_db_perf_stage_max_us[7];
+volatile uint32_t g_db_perf_stage_last_us[7];
+
+static uint32_t us_perf_now(void) { return DWT->CYCCNT; }
+static uint32_t us_perf_us(uint32_t t0) { return (us_perf_now() - t0) / 400u; }
+
+static void us_perf_api(uint32_t t0)
+{
+    uint32_t us = us_perf_us(t0);
+    g_db_perf_calls++;
+    g_db_perf_last_us = us;
+    if (us > g_db_perf_max_us) { g_db_perf_max_us = us; }
+    if (us > 16000u) { g_db_perf_over16++; }
+    if (us > 50000u) { g_db_perf_over50++; }
+}
+
+static void us_perf_stage(uint32_t stage, uint32_t t0)
+{
+    uint32_t us = us_perf_us(t0);
+    g_db_perf_stage_last_us[stage] = us;
+    if (us > g_db_perf_stage_max_us[stage]) { g_db_perf_stage_max_us[stage] = us; }
+}
 
 #define US_DIR           "/YMGUI/DATA"
 #define US_CONTACTS_NAME "YMCONTACTS"
@@ -519,6 +564,7 @@ static int us_write_tx(const char* path, const char* name,
     UINT bw = 0;
     int st;
     int moved = 0;
+    uint32_t pt0 = us_perf_now();
 
     if (len > (US_BUF_MAX - US_HDR_MAX)) { g_db_rc = (uint32_t)FR_DENIED; return -4; }
     if ((us_derived(path, ".TMP", tmp, sizeof(tmp)) != 0) ||
@@ -530,6 +576,7 @@ static int us_write_tx(const char* path, const char* name,
 
     if (fatfs_ensure_mounted() != 0) { g_db_rc = 0xFFFFFFFEu; return -1; }
     if (us_ensure_dir() != 0) { g_db_rc = (uint32_t)FR_NO_PATH; return -1; }
+    us_perf_stage(0u, pt0); pt0 = us_perf_now();
 
     fr = f_open(&f, tmp, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE));
     if (fr != FR_OK) { g_db_rc = (uint32_t)fr; return -4; }
@@ -551,6 +598,8 @@ static int us_write_tx(const char* path, const char* name,
         return -4;
     }
 
+    us_perf_stage(1u, pt0); pt0 = us_perf_now();
+
     /* 回读校验 TMP：头、长度、CRC、代数全部对上才算写完 */
     st = us_probe(tmp, name, &pg);
     if ((st != US_ST_OK) || (pg != gen))
@@ -559,6 +608,7 @@ static int us_write_tx(const char* path, const char* name,
         g_db_rc = (uint32_t)FR_INT_ERR;
         return -4;
     }
+    us_perf_stage(2u, pt0); pt0 = us_perf_now();
     if (us_inj_hit(1u) != 0) { return -4; }   /* 现场：TMP 已写完，旧文件未动 */
 
     fr = f_stat(path, &fi);
@@ -584,6 +634,7 @@ static int us_write_tx(const char* path, const char* name,
         g_db_rc = (uint32_t)fr;
         return -4;
     }
+    us_perf_stage(3u, pt0); pt0 = us_perf_now();
     if (us_inj_hit(2u) != 0) { return -4; }   /* 现场：正式已改名 BAK，TMP 待改名 */
 
     if (f_rename(tmp, path) != FR_OK)
@@ -598,6 +649,7 @@ static int us_write_tx(const char* path, const char* name,
         g_db_rc = (uint32_t)FR_DENIED;
         return -4;
     }
+    us_perf_stage(4u, pt0); pt0 = us_perf_now();
     if (us_inj_hit(3u) != 0) { return -4; }   /* 现场：正式已替换，BAK 未删 */
 
     st = us_probe(path, name, &pg);
@@ -606,7 +658,9 @@ static int us_write_tx(const char* path, const char* name,
         g_db_rc = (uint32_t)FR_INT_ERR;
         return -4;
     }
+    us_perf_stage(5u, pt0); pt0 = us_perf_now();
     (void)us_unlink_if_exists(bak);
+    us_perf_stage(6u, pt0);
 
     g_db_saves++;
     g_db_bytes = len;
@@ -688,25 +742,30 @@ static void contacts_load(void)
     if (st == US_ST_OK) { g_db_rc = 0u; }
 }
 
-static int contacts_store(void)
+static int us_contacts_body(char* dst, uint32_t* out_len)
 {
-    uint32_t k;
+    uint32_t k = 0u;
     int i;
-    int rc;
-
-    us_copy(s_buf, US_BUF_MAX, "");
-    k = 0u;
     for (i = 0; i < s_nc; ++i)
     {
         uint32_t a = us_slen(s_contacts[i].name);
         uint32_t b = us_slen(s_contacts[i].num);
         if ((k + a + b + 3u) >= (US_BUF_MAX - US_HDR_MAX)) { g_db_rc = (uint32_t)FR_DENIED; return -4; }
-        memcpy(s_buf + k, s_contacts[i].name, a); k += a;
-        s_buf[k++] = '\t';
-        memcpy(s_buf + k, s_contacts[i].num, b); k += b;
-        s_buf[k++] = '\n';
+        memcpy(dst + k, s_contacts[i].name, a); k += a;
+        dst[k++] = '\t';
+        memcpy(dst + k, s_contacts[i].num, b); k += b;
+        dst[k++] = '\n';
     }
-    s_buf[k] = 0;
+    dst[k] = 0;
+    *out_len = k;
+    return 0;
+}
+
+static int contacts_store(void)
+{
+    uint32_t k = 0u;
+    int rc = us_contacts_body(s_buf, &k);
+    if (rc != 0) { return rc; }
     rc = us_write_tx(US_CONTACTS_PATH, US_CONTACTS_NAME, s_buf, k, s_c_gen + 1u);
     if (rc == 0) { s_c_gen++; }
     return rc;
@@ -874,24 +933,29 @@ static void tasks_load(void)
     if (st == US_ST_OK) { g_db_rc = 0u; }
 }
 
-static int tasks_store(void)
+static int us_tasks_body(char* dst, uint32_t* out_len)
 {
-    uint32_t k;
+    uint32_t k = 0u;
     int i;
-    int rc;
-
-    us_copy(s_buf, US_BUF_MAX, "");
-    k = 0u;
     for (i = 0; i < s_nt; ++i)
     {
         uint32_t tl = us_slen(s_tasks[i].text);
         if ((k + tl + 4u) >= (US_BUF_MAX - US_HDR_MAX)) { g_db_rc = (uint32_t)FR_DENIED; return -4; }
-        s_buf[k++] = s_tasks[i].done ? '1' : '0';
-        s_buf[k++] = '\t';
-        memcpy(s_buf + k, s_tasks[i].text, tl); k += tl;
-        s_buf[k++] = '\n';
+        dst[k++] = s_tasks[i].done ? '1' : '0';
+        dst[k++] = '\t';
+        memcpy(dst + k, s_tasks[i].text, tl); k += tl;
+        dst[k++] = '\n';
     }
-    s_buf[k] = 0;
+    dst[k] = 0;
+    *out_len = k;
+    return 0;
+}
+
+static int tasks_store(void)
+{
+    uint32_t k = 0u;
+    int rc = us_tasks_body(s_buf, &k);
+    if (rc != 0) { return rc; }
     rc = us_write_tx(US_TASKS_PATH, US_TASKS_NAME, s_buf, k, s_t_gen + 1u);
     if (rc == 0) { s_t_gen++; }
     return rc;
@@ -1086,6 +1150,358 @@ int BoardChat_Append(const char* peer, const char* text)
     return (rc == 0) ? 0 : -4;
 }
 
+/* ===================== R6 分阶段 Storage Service =====================
+ * UI 回调只做内存缓存变更 + 快照入队并返回；FatFs 事务由 user_store_poll()
+ * 每拍推进一个阶段。阶段划分依据实测：TMP 写 15.3ms / 正式→BAK 16.1ms /
+ * 删 BAK 11.4ms 必须拆开。队列 4 项、缓冲放 SRAM2，不占 DTCM heap0。 */
+#define US_SVC_QUEUE 4u
+#define US_SVC_K_CONTACTS 1u
+#define US_SVC_K_TASKS    2u
+#define US_SVC_K_CHAT     3u
+
+typedef struct
+{
+    uint8_t  kind;
+    uint8_t  busy;
+    char     path[48];
+    char     name[16];
+    char     tmp[64];
+    char     bak[64];
+    char     hdr[US_HDR_MAX];
+    uint8_t  body[US_BUF_MAX];
+    uint32_t len;
+    uint32_t gen;
+    uint32_t hlen;
+    uint32_t crc;
+    uint8_t  stage;
+    uint8_t  has_orig;
+    uint8_t  moved_bak;
+    uint8_t  removed_bak;
+    int      result;
+} UsSvcJob;
+
+__attribute__((section(".bss_sram2"), aligned(8)))
+static UsSvcJob s_svc_jobs[US_SVC_QUEUE];
+__attribute__((section(".bss_sram2"), aligned(8)))
+static FIL s_svc_file;
+static uint8_t s_svc_head = 0u, s_svc_count = 0u, s_svc_open = 0u;
+volatile uint32_t g_db_svc_ticks = 0;
+volatile uint32_t g_db_svc_done = 0;
+volatile uint32_t g_db_svc_fail = 0;
+volatile uint32_t g_db_svc_max_stage_us = 0;
+volatile uint32_t g_db_svc_stage_max_us[12];
+
+static uint32_t us_svc_pending_gen(const char* path, uint32_t current)
+{
+    uint32_t g = current, i;
+    for (i = 0u; i < US_SVC_QUEUE; i++)
+    {
+        if ((s_svc_jobs[i].busy != 0u) && (strcmp(s_svc_jobs[i].path, path) == 0)) { g++; }
+    }
+    return g;
+}
+
+static int us_svc_submit(uint8_t kind, const char* path, const char* name,
+                         const char* body, uint32_t len, uint32_t gen)
+{
+    uint32_t i, slot;
+    if (len > (US_BUF_MAX - US_HDR_MAX)) { g_db_rc = (uint32_t)FR_DENIED; return -4; }
+    if (s_svc_count >= US_SVC_QUEUE) { g_db_rc = (uint32_t)FR_DENIED; return -6; }
+    slot = (uint32_t)s_svc_head + s_svc_count;
+    while (slot >= US_SVC_QUEUE) { slot -= US_SVC_QUEUE; }
+    memset(&s_svc_jobs[slot], 0, sizeof(s_svc_jobs[slot]));
+    for (i = 0u; i < sizeof(s_svc_jobs[slot].path); i++)
+    {
+        if ((s_svc_jobs[slot].path[i] = path[i]) == 0) { break; }
+    }
+    for (i = 0u; i < sizeof(s_svc_jobs[slot].name); i++)
+    {
+        if ((s_svc_jobs[slot].name[i] = name[i]) == 0) { break; }
+    }
+    memcpy(s_svc_jobs[slot].body, body, len);
+    s_svc_jobs[slot].body[len] = 0;
+    s_svc_jobs[slot].len = len;
+    s_svc_jobs[slot].gen = gen;
+    s_svc_jobs[slot].kind = kind;
+    s_svc_jobs[slot].busy = 1u;
+    s_svc_jobs[slot].result = -1;
+    s_svc_count++;
+    g_db_rc = 0u;
+    return 0;
+}
+
+static void us_svc_gen_done(UsSvcJob* j)
+{
+    if (j->kind == US_SVC_K_CONTACTS) { s_c_gen = j->gen; }
+    else if (j->kind == US_SVC_K_TASKS) { s_t_gen = j->gen; }
+}
+
+static void us_svc_fail(UsSvcJob* j, int rc)
+{
+    if (s_svc_open != 0u) { (void)f_close(&s_svc_file); s_svc_open = 0u; }
+    (void)us_unlink_if_exists(j->tmp);
+    if ((j->moved_bak != 0u) && (j->removed_bak == 0u))
+    {
+        (void)f_rename(j->bak, j->path); /* 最后一道回滚，失败则由启动恢复兜底 */
+    }
+    j->result = rc;
+    g_db_rc = (uint32_t)FR_INT_ERR;
+    g_db_svc_fail++;
+}
+
+/* 每拍只推进一阶段；返回 1 = 本拍执行过 FatFs 阶段。 */
+static int us_service_step(void)
+{
+    UsSvcJob* j;
+    uint32_t t0, us;
+    FRESULT fr;
+    int st;
+    UINT bw = 0u;
+    uint32_t pg = 0u;
+
+    if ((s_svc_count == 0u) || (s_svc_head >= US_SVC_QUEUE)) { return 0; }
+    j = &s_svc_jobs[s_svc_head];
+    st = (int)j->stage;
+    t0 = us_perf_now();
+    g_db_svc_ticks++;
+
+    switch (j->stage)
+    {
+    case 0u:
+        if ((us_derived(j->path, ".TMP", j->tmp, sizeof(j->tmp)) != 0) ||
+            (us_derived(j->path, ".BAK", j->bak, sizeof(j->bak)) != 0)) { us_svc_fail(j, -4); break; }
+        j->crc = us_crc32((const char*)j->body, j->len);
+        j->hlen = us_make_hdr(j->hdr, sizeof(j->hdr), j->name, j->gen, j->crc, j->len);
+        if ((j->hlen == 0u) || (j->hlen >= US_HDR_MAX) ||
+            (fatfs_ensure_mounted() != 0) || (us_ensure_dir() != 0)) { us_svc_fail(j, -4); break; }
+        j->stage = 1u;
+        break;
+    case 1u:
+        fr = f_open(&s_svc_file, j->tmp, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE));
+        if (fr != FR_OK) { us_svc_fail(j, -4); break; }
+        s_svc_open = 1u;
+        bw = 0u;
+        fr = f_write(&s_svc_file, j->hdr, (UINT)j->hlen, &bw);
+        if ((fr != FR_OK) || (bw != (UINT)j->hlen)) { us_svc_fail(j, -4); break; }
+        j->stage = 2u;
+        break;
+    case 2u:
+        bw = 0u;
+        fr = f_write(&s_svc_file, (const char*)j->body, (UINT)j->len, &bw);
+        if ((fr != FR_OK) || (bw != (UINT)j->len)) { us_svc_fail(j, -4); break; }
+        j->stage = 3u;
+        break;
+    case 3u:
+        if (f_sync(&s_svc_file) != FR_OK) { us_svc_fail(j, -4); break; }
+        j->stage = 4u;
+        break;
+    case 4u:
+        fr = f_close(&s_svc_file);
+        s_svc_open = 0u;
+        if (fr != FR_OK) { us_svc_fail(j, -4); break; }
+        j->stage = 5u;
+        break;
+    case 5u:
+        st = us_probe(j->tmp, j->name, &pg);
+        if ((st != US_ST_OK) || (pg != j->gen)) { us_svc_fail(j, -4); break; }
+        if (us_inj_hit(1u) == 0u) { j->stage = 6u; }
+        break;
+    case 6u:
+        {
+            FILINFO fi;
+            fr = f_stat(j->path, &fi);
+            if ((fr != FR_OK) && (fr != FR_NO_FILE) && (fr != FR_NO_PATH)) { us_svc_fail(j, -4); break; }
+            j->has_orig = (fr == FR_OK) ? 1u : 0u;
+            j->stage = 7u;
+        }
+        break;
+    case 7u:
+        if (j->has_orig != 0u)
+        {
+            FILINFO fi;
+            fr = f_stat(j->bak, &fi);
+            if (fr == FR_OK)
+            {
+                if (us_unlink_if_exists(j->bak) != 0) { us_svc_fail(j, -4); break; }
+                j->removed_bak = 1u;
+            }
+            else if ((fr != FR_NO_FILE) && (fr != FR_NO_PATH)) { us_svc_fail(j, -4); break; }
+        }
+        j->stage = 8u;
+        break;
+    case 8u:
+        if ((j->has_orig != 0u) && (f_rename(j->path, j->bak) != FR_OK)) { us_svc_fail(j, -4); break; }
+        j->moved_bak = j->has_orig;
+        if (us_inj_hit(2u) == 0u) { j->stage = 9u; }
+        break;
+    case 9u:
+        if (f_rename(j->tmp, j->path) != FR_OK) { us_svc_fail(j, -4); break; }
+        if (us_inj_hit(3u) == 0u) { j->stage = 10u; }
+        break;
+    case 10u:
+        st = us_probe(j->path, j->name, &pg);
+        if ((st != US_ST_OK) || (pg != j->gen)) { us_svc_fail(j, -4); break; }
+        j->stage = 11u;
+        break;
+    case 11u:
+        (void)us_unlink_if_exists(j->bak);
+        us_svc_gen_done(j);
+        g_db_saves++;
+        g_db_bytes = j->len;
+        g_db_gen = j->gen;
+        g_db_rc = 0u;
+        j->result = 0;
+        g_db_svc_done++;
+        memset(j, 0, sizeof(*j));             /* busy=0，槽位回到空闲池 */
+        s_svc_head++;
+        if (s_svc_head >= US_SVC_QUEUE) { s_svc_head = 0u; }
+        s_svc_count--;
+        break;
+    default:
+        us_svc_fail(j, -4);
+        break;
+    }
+
+    us = us_perf_us(t0);
+    if (us > g_db_svc_max_stage_us) { g_db_svc_max_stage_us = us; }
+    if ((st >= 0) && (st < 12) && (us > g_db_svc_stage_max_us[st]))
+    {
+        g_db_svc_stage_max_us[st] = us;
+    }
+    return 1;
+}
+
+/* ---- UI 用异步 API：内存立即生效，落盘交给服务；返回值与同步版一致 ---- */
+int BoardContacts_SaveAsync(int i, const char* name, const char* number)
+{
+    char cn[US_NAME_MAX], cm[US_NUM_MAX];
+    uint32_t len = 0u, gen;
+    int idx, old_n, rc;
+
+    us_clean_copy(cn, sizeof(cn), name);
+    us_clean_copy(cm, sizeof(cm), number);
+    if ((cn[0] == 0) || (cm[0] == 0)) { g_db_rc = (uint32_t)FR_INVALID_PARAMETER; return -2; }
+    contacts_ensure();
+    if (contacts_unblock() != 0) { g_db_rc = (uint32_t)FR_DENIED; return -5; }
+    old_n = s_nc;
+    if (i < 0)
+    {
+        if (s_nc >= (int)US_MAX_CONTACTS) { g_db_rc = (uint32_t)FR_DENIED; return -3; }
+        idx = s_nc++;
+    }
+    else
+    {
+        if (i >= s_nc) { g_db_rc = (uint32_t)FR_INVALID_PARAMETER; return -2; }
+        idx = i;
+    }
+    us_copy(s_contacts[idx].name, sizeof(s_contacts[idx].name), cn);
+    us_copy(s_contacts[idx].num,  sizeof(s_contacts[idx].num),  cm);
+    rc = us_contacts_body(s_buf2, &len);
+    gen = us_svc_pending_gen(US_CONTACTS_PATH, s_c_gen) + 1u;
+    if (rc == 0) { rc = us_svc_submit(US_SVC_K_CONTACTS, US_CONTACTS_PATH, US_CONTACTS_NAME, s_buf2, len, gen); }
+    if (rc != 0) { s_nc = old_n; return rc; }
+    return idx;
+}
+
+int BoardContacts_DeleteAsync(int i)
+{
+    uint32_t len = 0u, gen;
+    int k, rc, old_n;
+
+    contacts_ensure();
+    if (contacts_unblock() != 0) { g_db_rc = (uint32_t)FR_DENIED; return -5; }
+    if ((i < 0) || (i >= s_nc)) { return -2; }
+    old_n = s_nc;
+    for (k = i; k + 1 < s_nc; ++k) { s_contacts[k] = s_contacts[k + 1]; }
+    s_nc--;
+    rc = us_contacts_body(s_buf2, &len);
+    gen = us_svc_pending_gen(US_CONTACTS_PATH, s_c_gen) + 1u;
+    if (rc == 0) { rc = us_svc_submit(US_SVC_K_CONTACTS, US_CONTACTS_PATH, US_CONTACTS_NAME, s_buf2, len, gen); }
+    if (rc != 0) { s_nc = old_n; return rc; }
+    return 0;
+}
+
+int BoardTasks_SetDoneAsync(int i, int done)
+{
+    uint32_t len = 0u, gen;
+    uint8_t old = 0;
+    int rc;
+
+    tasks_ensure();
+    if (tasks_unblock() != 0) { g_db_rc = (uint32_t)FR_DENIED; return -5; }
+    if ((i < 0) || (i >= s_nt)) { return -2; }
+    old = s_tasks[i].done;
+    s_tasks[i].done = (done != 0u) ? 1u : 0u;
+    rc = us_tasks_body(s_buf2, &len);
+    gen = us_svc_pending_gen(US_TASKS_PATH, s_t_gen) + 1u;
+    if (rc == 0) { rc = us_svc_submit(US_SVC_K_TASKS, US_TASKS_PATH, US_TASKS_NAME, s_buf2, len, gen); }
+    if (rc != 0) { s_tasks[i].done = old; return rc; }
+    return 0;
+}
+
+int BoardTasks_AddAsync(const char* text)
+{
+    char ct[US_TASK_MAX];
+    uint32_t len = 0u, gen;
+    int idx, rc;
+
+    us_clean_copy(ct, sizeof(ct), text);
+    if (ct[0] == 0) { g_db_rc = (uint32_t)FR_INVALID_PARAMETER; return -2; }
+    tasks_ensure();
+    if (tasks_unblock() != 0) { g_db_rc = (uint32_t)FR_DENIED; return -5; }
+    if (s_nt >= (int)US_MAX_TASKS) { g_db_rc = (uint32_t)FR_DENIED; return -3; }
+    idx = s_nt;
+    us_copy(s_tasks[idx].text, sizeof(s_tasks[idx].text), ct);
+    s_tasks[idx].done = 0;
+    s_nt++;
+    rc = us_tasks_body(s_buf2, &len);
+    gen = us_svc_pending_gen(US_TASKS_PATH, s_t_gen) + 1u;
+    if (rc == 0) { rc = us_svc_submit(US_SVC_K_TASKS, US_TASKS_PATH, US_TASKS_NAME, s_buf2, len, gen); }
+    if (rc != 0) { s_nt--; return rc; }
+    return idx;
+}
+
+int BoardChat_AppendAsync(const char* peer, const char* text)
+{
+    char path[40], ct[200];
+    uint32_t blen = 0u, gen = 0u, k, len;
+    int st, rc;
+
+    us_clean_copy(ct, sizeof(ct), text);
+    if (ct[0] == 0) { g_db_rc = (uint32_t)FR_INVALID_PARAMETER; return -2; }
+    chat_path(path, (uint32_t)sizeof(path), peer);
+    st = us_load(path, US_CHAT_NAME, US_BUF_MAX - 1u, &blen, &gen);
+    if ((st != US_ST_OK) && (st != US_ST_NF))
+    {
+        g_db_rc = (st == US_ST_IOERR) ? 0xFFFFFFFEu : (uint32_t)FR_INT_ERR;
+        return -5;
+    }
+    if ((st == US_ST_OK) && (blen > 1500u))
+    {
+        uint32_t cut = blen - 1500u;
+        while ((cut < blen) && (s_buf[cut] != '\n')) { cut++; }
+        if (cut < blen) { cut++; }
+        memmove(s_buf, s_buf + cut, blen - cut);
+        blen -= cut;
+    }
+    k = blen;
+    s_buf2[k++] = 'm'; s_buf2[k++] = 'e'; s_buf2[k++] = '\t';
+    {
+        uint32_t cl = us_slen(ct);
+        if ((k + cl + 2u) >= (US_BUF_MAX - US_HDR_MAX)) { cl = (US_BUF_MAX - US_HDR_MAX) - k - 2u; }
+        memcpy(s_buf2 + k, ct, cl); k += cl;
+    }
+    s_buf2[k++] = '\n'; s_buf2[k] = 0; len = k;
+    gen = us_svc_pending_gen(path, gen) + 1u;
+    rc = us_svc_submit(US_SVC_K_CHAT, path, US_CHAT_NAME, s_buf2, len, gen);
+    return (rc == 0) ? 0 : -4;
+}
+
+int user_store_job_pending(void)
+{
+    return (s_svc_count != 0u) ? 1 : 0;
+}
+
 /* ===================== 验收钩子（见 user_store.h）===================== */
 
 volatile uint32_t g_db_test = 0;
@@ -1102,12 +1518,25 @@ static int us_find_contact(const char* name)
     return -1;
 }
 
+/* 验收钩子必须走公开包装，才能量到 UI 回调同口径的耗时。 */
+#undef BoardContacts_Count
+#undef BoardContacts_Get
+#undef BoardContacts_Save
+#undef BoardContacts_Delete
+#undef BoardTasks_Count
+#undef BoardTasks_Get
+#undef BoardTasks_SetDone
+#undef BoardTasks_Add
+#undef BoardChat_Load
+#undef BoardChat_Append
+
 void user_store_poll(void)
 {
     uint32_t m = g_db_test;
     uint32_t i;
     int      rc;
 
+    (void)us_service_step();        /* Storage Service：每拍最多推进一个 FatFs 阶段 */
     if (m == 0u) { return; }
     g_db_test = 0u;
     for (i = 0u; i < 8u; ++i) { g_db_test_res[i] = 0u; }
@@ -1350,8 +1779,96 @@ void user_store_poll(void)
         g_db_test_res[2] = (uint32_t)s_nt;
         g_db_test_res[3] = (uint32_t)s_t_blocked;
         break;
+    case 16u:
+        /* R6 计时专用：经公开包装执行典型 UI 写/读，结果供 SWD 读 perf 诊断。 */
+        g_db_test_res[0] = (uint32_t)BoardContacts_Save(-1, "计时联系人", "13900012345");
+        g_db_test_res[1] = (uint32_t)BoardTasks_Add("计时任务");
+        g_db_test_res[2] = (uint32_t)BoardChat_Append("13900012345", "计时消息");
+        g_db_test_res[3] = (uint32_t)BoardChat_Load("13900012345", s_buf2, 512);
+        g_db_test_res[4] = (uint32_t)BoardContacts_Count();
+        break;
+    case 17u:
+        /* R6 Storage Service：提交三个写事务，主循环分阶段落盘；
+         * res[0..2]=提交返回，res[3..4]=聊天读取字节与联系人条数。 */
+        g_db_test_res[0] = (uint32_t)BoardContacts_SaveAsync(-1, "服务联系人", "13900056789");
+        g_db_test_res[1] = (uint32_t)BoardTasks_AddAsync("服务任务");
+        g_db_test_res[2] = (uint32_t)BoardChat_AppendAsync("13900056789", "服务消息");
+        g_db_test_res[3] = (uint32_t)BoardChat_Load("13900056789", s_buf2, 512);
+        g_db_test_res[4] = (uint32_t)BoardContacts_Count();
+        break;
+    case 18u:
+        /* R6 清理：删掉 Storage Service 专项写入，避免污染既有 user_data_check。 */
+        {
+            int ci = us_find_contact("服务联系人");
+            int ti = -1;
+            char path[40];
+            if (ci >= 0) { (void)BoardContacts_DeleteAsync(ci); }
+            for (i = 0; i < (uint32_t)s_nt; ++i)
+            {
+                if (strcmp(s_tasks[i].text, "服务任务") == 0) { ti = (int)i; break; }
+            }
+            if (ti >= 0)
+            {
+                uint32_t k, len = 0u;
+                for (k = (uint32_t)ti; k + 1u < (uint32_t)s_nt; ++k) { s_tasks[k] = s_tasks[k + 1]; }
+                s_nt--;
+                if (us_tasks_body(s_buf2, &len) == 0)
+                {
+                    (void)us_svc_submit(US_SVC_K_TASKS, US_TASKS_PATH, US_TASKS_NAME,
+                                        s_buf2, len,
+                                        us_svc_pending_gen(US_TASKS_PATH, s_t_gen) + 1u);
+                }
+            }
+            chat_path(path, (uint32_t)sizeof(path), "13900056789");
+            (void)f_unlink(path);
+            g_db_test_res[0] = (uint32_t)(ci >= 0 ? 1u : 0u);
+            g_db_test_res[1] = (uint32_t)(ti >= 0 ? 1u : 0u);
+        }
+        break;
+    case 19u:
+        /* R6 复核：读取 Storage Service 会话，res[0]=字节，res[1]=是否含“服务消息”。 */
+        g_db_test_res[0] = (uint32_t)BoardChat_Load("13900056789", s_buf2, 512);
+        g_db_test_res[1] = (strstr(s_buf2, "服务消息") != NULL) ? 1u : 0u;
+        break;
     default:
         g_db_test_res[0] = 0xFFFFFFFFu;
         break;
     }
 }
+
+/* ---- R6 公开 API 计时包装 ---- */
+#undef BoardContacts_Count
+#undef BoardContacts_Get
+#undef BoardContacts_Save
+#undef BoardContacts_Delete
+#undef BoardTasks_Count
+#undef BoardTasks_Get
+#undef BoardTasks_SetDone
+#undef BoardTasks_Add
+#undef BoardChat_Load
+#undef BoardChat_Append
+
+/* 手写包装，避免宏参数里的类型逗号被当成多个实参。 */
+#define US_WRAP_BEGIN uint32_t _t = us_perf_now(); int _r =
+#define US_WRAP_END us_perf_api(_t); return _r;
+
+int BoardContacts_Count(void)
+{ US_WRAP_BEGIN us_impl_BoardContacts_Count(); US_WRAP_END }
+int BoardContacts_Get(int i, char* name, int n, char* number, int m)
+{ US_WRAP_BEGIN us_impl_BoardContacts_Get(i, name, n, number, m); US_WRAP_END }
+int BoardContacts_Save(int i, const char* name, const char* number)
+{ US_WRAP_BEGIN us_impl_BoardContacts_Save(i, name, number); US_WRAP_END }
+int BoardContacts_Delete(int i)
+{ US_WRAP_BEGIN us_impl_BoardContacts_Delete(i); US_WRAP_END }
+int BoardTasks_Count(void)
+{ US_WRAP_BEGIN us_impl_BoardTasks_Count(); US_WRAP_END }
+int BoardTasks_Get(int i, char* text, int n, int* done)
+{ US_WRAP_BEGIN us_impl_BoardTasks_Get(i, text, n, done); US_WRAP_END }
+int BoardTasks_SetDone(int i, int done)
+{ US_WRAP_BEGIN us_impl_BoardTasks_SetDone(i, done); US_WRAP_END }
+int BoardTasks_Add(const char* text)
+{ US_WRAP_BEGIN us_impl_BoardTasks_Add(text); US_WRAP_END }
+int BoardChat_Load(const char* peer, char* out, int n)
+{ US_WRAP_BEGIN us_impl_BoardChat_Load(peer, out, n); US_WRAP_END }
+int BoardChat_Append(const char* peer, const char* text)
+{ US_WRAP_BEGIN us_impl_BoardChat_Append(peer, text); US_WRAP_END }

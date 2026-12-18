@@ -76,6 +76,21 @@ int  BoardTasks_Add(const char* text);
 int  BoardChat_Load(const char* peer, char* out, int n);
 int  BoardChat_Append(const char* peer, const char* text);
 
+/* ---- R6 Storage Service：UI 用异步提交，内存立即生效、落盘由主循环分阶段推进 ----
+ * 返回值与同步版一致；队列满返回 -6。写失败只反映在 g_db_rc / g_db_svc_fail，
+ * 内存态会在下次重新加载时按卡上事务结果重同步。 */
+int  BoardContacts_SaveAsync(int i, const char* name, const char* number);
+int  BoardContacts_DeleteAsync(int i);
+int  BoardTasks_SetDoneAsync(int i, int done);
+int  BoardTasks_AddAsync(const char* text);
+int  BoardChat_AppendAsync(const char* peer, const char* text);
+int  user_store_job_pending(void);
+extern volatile uint32_t g_db_svc_ticks;   /* 服务推进过的阶段数 */
+extern volatile uint32_t g_db_svc_done;    /* 完成的事务数 */
+extern volatile uint32_t g_db_svc_fail;    /* 失败的事务数 */
+extern volatile uint32_t g_db_svc_max_stage_us; /* 单阶段最大耗时（us） */
+extern volatile uint32_t g_db_svc_stage_max_us[12]; /* 各阶段最大耗时（us） */
+
 /* ---- 验收钩子（SWD 写 g_db_test 触发，下一拍执行完自动清 0）----
  * 用途：板上没有 PC 读卡器，验收脚本用这一组命令写/重载/清理测试数据：
  *   1 = 确保测试联系人「测试联系人 / 13900000099」存在（没有则追加）
@@ -96,9 +111,22 @@ int  BoardChat_Append(const char* peer, const char* text);
  *  13 = 正式改名 BAK + 写坏 TMP 后重载（应从 BAK 恢复并清理坏 TMP）
  *  14 = 注入读 I/O 错误并重载：显示默认但封锁，保存/追加返回 -5（不覆盖）
  *  15 = 撤销读错误注入并重载：恢复基线
+ *  16 = R6 计时：经公开包装执行联系人/待办/聊天写与读取，读 g_db_perf_*
+ *  17 = R6 Storage Service：提交联系人/待办/聊天三个异步写，等 g_db_svc_done +3 后用模式 5 复核
+ *  18 = 清理模式 17 写入的服务联系人/待办/聊天
+ *  19 = 读取服务会话：res[0]=字节，res[1]=含“服务消息”
  * 这些钩子只在 g_db_test 非 0 时执行，常态零行为。 */
 extern volatile uint32_t g_db_test;
 extern volatile uint32_t g_db_test_res[8];
+
+/* R6 测量：公开 API 的 UI 回调耗时（微秒），以及事务写各阶段最大耗时。 */
+extern volatile uint32_t g_db_perf_calls;
+extern volatile uint32_t g_db_perf_last_us;
+extern volatile uint32_t g_db_perf_max_us;
+extern volatile uint32_t g_db_perf_over16;
+extern volatile uint32_t g_db_perf_over50;
+extern volatile uint32_t g_db_perf_stage_max_us[7];
+extern volatile uint32_t g_db_perf_stage_last_us[7];
 void user_store_poll(void);
 
 #endif /* USER_STORE_H */

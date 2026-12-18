@@ -249,7 +249,7 @@ static void form_save(GYOBJ obj)
 	(void)obj;
 	const char* name = YMGUI_TextInput_GetText(state.name_input);
 	const char* num  = YMGUI_TextInput_GetText(state.num_input);
-	int idx = BoardContacts_Save(state.editing >= 0 ? state.editing : -1, name, num);
+	int idx = BoardContacts_SaveAsync(state.editing >= 0 ? state.editing : -1, name, num);
 	if (idx < 0)
 	{
 		char st[96];
@@ -274,7 +274,7 @@ static void form_del(GYOBJ obj)
 		PhoneUI_text_set(state.form_status, "新建联系人尚未保存，无需删除");
 		return;
 	}
-	int rc = BoardContacts_Delete(state.editing);
+	int rc = BoardContacts_DeleteAsync(state.editing);
 	if (rc < 0)
 	{
 		char st[48];

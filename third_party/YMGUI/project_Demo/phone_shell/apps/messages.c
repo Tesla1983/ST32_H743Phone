@@ -117,7 +117,7 @@ static void message_send(GYOBJ obj)
 		PhoneUI_text_set(state.message_status, "请填写收件人和消息内容");
 		return;
 	}
-	int rc = BoardChat_Append(peer, text);
+	int rc = BoardChat_AppendAsync(peer, text);
 	if (rc < 0)
 	{
 		char st[48];
