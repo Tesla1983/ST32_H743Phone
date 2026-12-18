@@ -435,10 +435,12 @@ def main():
     # 缩放/硬件解码路径的输出尺寸可能与源图不同，按设备端实际输出宽高断言。
     out_w = rd1("g_img_out_w") if has("g_img_out_w") else W
     out_h = rd1("g_img_out_h") if has("g_img_out_h") else H
-    expected_img_out = out_w * out_h * 2
-    chk("手动 %s 输出字节数正确（%dx%d）" % (fmt, out_w, out_h),
-        img_out == expected_img_out,
-        "%d != %d" % (img_out, expected_img_out))
+    # JPEG 可按 g_img_scale 原尺寸或降采样输出；两者都以设备端尺寸/字节一致为准。
+    ok_full = (img_out == W * H * 2)
+    ok_scaled = (out_w > 0) and (out_h > 0) and (img_out == out_w * out_h * 2)
+    chk("手动 %s 输出字节数正确（%dx%d 或 %dx%d）" % (fmt, W, H, out_w, out_h),
+        ok_full or ok_scaled,
+        "%d != %d/%d" % (img_out, W * H * 2, out_w * out_h * 2 if out_w and out_h else -1))
     chk("手动导入确实分片", img_last_slices >= 4, "last_slices=%s" % img_last_slices)
     if not args.keep_gallery and not use_bt:
         chk("手动导入后图库 +1（基线下）", img_count1 == base_count + 1,

@@ -8,6 +8,7 @@ extern uint32_t _estack[];      /* 栈顶（高地址） */
 volatile uint32_t g_stack_wm_min_free_bytes = 0xFFFFFFFFu;
 volatile uint32_t g_stack_wm_last_free_bytes = 0xFFFFFFFFu;
 volatile uint32_t g_stack_wm_samples = 0;
+volatile uint32_t g_stack_wm_saturated = 0;
 volatile uint32_t g_stack_wm_overflow = 0;
 
 static uint32_t s_wm_fill_end = 0u;   /* 哨兵填充上界，保留当前栈帧上方的 guard */
@@ -31,6 +32,7 @@ void stack_wm_init(void)
     for (p = _heap0_end; p < (uint32_t *)(uintptr_t)s_wm_fill_end; ++p) { *p = STACK_WM_PATTERN; }
     g_stack_wm_min_free_bytes = s_wm_fill_end - bottom;
     g_stack_wm_last_free_bytes = g_stack_wm_min_free_bytes;
+    g_stack_wm_saturated = 1u;     /* 初始未使用到测量范围 */
     g_stack_wm_samples = 1u;
 }
 
@@ -49,6 +51,12 @@ void stack_wm_sample(void)
     free_bytes = (uint32_t)((uint32_t)(uintptr_t)p - bottom);
     g_stack_wm_last_free_bytes = free_bytes;
     if (free_bytes < g_stack_wm_min_free_bytes) { g_stack_wm_min_free_bytes = free_bytes; }
-    if (p >= (uint32_t *)(uintptr_t)s_wm_fill_end) { g_stack_wm_overflow = 1u; }
+
+    /* 语义区分：
+     *   扫描到填充上界都没碰到非哨兵 ⇒ saturated（余量≥测量上限，不是溢出）；
+     *   哨兵被写到栈底，或当前 SP 已低到栈底 ⇒ 真正 overflow。 */
+    if (p >= (uint32_t *)(uintptr_t)s_wm_fill_end) { g_stack_wm_saturated = 1u; }
+    else { g_stack_wm_saturated = 0u; }
+    if ((free_bytes == 0u) || (stack_wm_sp() <= bottom)) { g_stack_wm_overflow = 1u; }
     g_stack_wm_samples++;
 }

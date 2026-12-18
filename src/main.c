@@ -985,6 +985,15 @@ int main(void)
 
         g_loop_count++;
 
+        /* QSPI/XIP 故障锁存：停止一切触摸/UI/存储/渲染服务（它们可能访问 XIP），
+         * 仅保留时基与 SWD 诊断，15 s 窗口后受控复位重建映射。 */
+        if (g_qspi_fault_latch != 0u)
+        {
+            if ((HAL_GetTick() - g_qspi_fault_at_ms) >= 15000u) { NVIC_SystemReset(); }
+            delay_ms(1u);
+            continue;
+        }
+
         /* 触摸：扫描厂商驱动并把坐标注入 YMGUI（拉取式，无中断）。
          * 图库导入已分片（P1-1）：img_store_poll 每个切片返回前都会 qspi_enter_mmap()，
          * 主循环跑在切片之间时 XIP 始终可读 ⇒ 导入期间触摸照常处理（并发写由 busy 拒绝）。
@@ -1037,6 +1046,13 @@ int main(void)
             }
         }
 
+        if (g_qspi_fault_latch != 0u)
+        {
+            /* 本拍探测刚置锁存：禁止继续进入图库/存储/渲染，下一拍起走诊断等待。 */
+            delay_ms(1u);
+            continue;
+        }
+
         /* 图库导入 / XIP 探针（写 g_img_test 触发，跑完自动清 0）。
          * 位置理由同上：它会擦写 W25Q128 的扇区（每个约 45 ms），期间 XIP 不可读，
          * 必须保证同一拍里不往屏上推内容。见 src/img_store.h 顶部。 */
@@ -1055,13 +1071,6 @@ int main(void)
 
         /* P1-D 用户数据验收钩子：只在 SWD 写 g_db_test 非 0 时执行一次，常态 1 次判断。 */
         user_store_poll();
-
-        /* QSPI 状态未知时不做盲目 XIP：留 1 s 给 SWD 读取诊断，再受控复位重建映射。 */
-        if ((g_qspi_fault_latch != 0u) &&
-            ((HAL_GetTick() - g_qspi_fault_at_ms) >= 15000u))
-        {
-            NVIC_SystemReset();
-        }
 
         /* ESP32 上行链路：把 ISR 收进环形缓冲的字节抽出来组帧、校验、解析。
          * 不碰 QSPI、不碰屏幕，放哪都行；挨着放只是为了让顺序一眼看清。 */

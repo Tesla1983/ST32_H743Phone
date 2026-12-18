@@ -91,6 +91,11 @@ extern volatile uint32_t g_db_svc_done;    /* 完成的事务数 */
 extern volatile uint32_t g_db_svc_fail;    /* 失败的事务数 */
 extern volatile uint32_t g_db_svc_max_stage_us; /* 单阶段最大耗时（us） */
 extern volatile uint32_t g_db_svc_stage_max_us[12]; /* 各阶段最大耗时（us） */
+extern volatile uint32_t g_db_svc_inject_stage; /* 指定阶段失败注入一次；0xFFFFFFFF=关 */
+extern volatile uint32_t g_db_svc_last_fail_stage;
+extern volatile uint32_t g_db_svc_dropped;      /* 失败后已释放的槽位数 */
+extern volatile uint32_t g_db_svc_pause;        /* 诊断：暂停服务推进 */
+extern volatile uint32_t g_db_svc_clear_req;    /* 诊断：清空队列并失效缓存 */
 
 /* ---- 验收钩子（SWD 写 g_db_test 触发，下一拍执行完自动清 0）----
  * 用途：板上没有 PC 读卡器，验收脚本用这一组命令写/重载/清理测试数据：
@@ -118,6 +123,9 @@ extern volatile uint32_t g_db_svc_stage_max_us[12]; /* 各阶段最大耗时（u
  *  19 = 读取服务会话：res[0]=字节，res[1]=含“服务消息”
  *  20 = 只注入 BAK IOERR，res[0]=状态(3=IOERR)，res[1..3]=正式/TMP/BAK 是否存在
  *  21 = 撤销注入并重载，验证 TMP 提升与恢复计数
+ *  22 = R8 队列满回滚：填满 4 槽后尝试联系人编辑/删除与待办新增/勾选，再丢弃队列
+ *  23 = 同一会话连续异步追加 3 条并立即读内存快照
+ *  24 = 复位后复核 3 条连续消息全部落盘
  * 这些钩子只在 g_db_test 非 0 时执行，常态零行为。 */
 extern volatile uint32_t g_db_test;
 extern volatile uint32_t g_db_test_res[8];

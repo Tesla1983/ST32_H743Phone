@@ -235,9 +235,20 @@ Flash 保持 `SR2.SUS=1`，下次启动普通擦除命令会被芯片忽略并�
 - `qspi_port_init()` 在确保 QE 后调用 `qspi_recover_orphan_suspend()`：
   读到 SUS=1 时发 `0x7A`，等待 BUSY/SUS 收敛；结果记入
   `g_qspi_boot_sus_cnt / g_qspi_boot_sus_rc`。
-- `img_store_clear()` / 测试模式 3 的清库改为：擦索引扇区后回读首 16 B
+- `img_store_clear()` / 测试模式 3 的清库改为：擦索引扇区后回读整扇 4 KB
   确认全 0xFF，最多重试 3 次；不成功则明确返回错误，不再伪造成功。
 - 清库后恢复 XIP 映射并立即将 `g_img_used / g_img_count` 归零。
 - 板上验证：复位后 `g_qspi_boot_sus_cnt=1`、`boot_sus_rc=0`；
   `img_slice_check` PASS（26 切片、52 ms、像素失配 0、去重 rc=17）；
   `jpeg_check` PASS（240×180/284×230 误差 3.51/3.61，640×480 rc=7）。
+
+### 9.5 最终 mmap 失败锁存与 XIP 业务阻断（R8）
+
+- `qspi_sus_finish()` 在清理前先强制 `qspi_exit_mmap()`，异常发生在映射态时
+  不再向映射模式发状态命令；退出失败直接锁存。
+- 最终 `qspi_enter_mmap()` 失败也置 `g_qspi_fault_latch=1`（rc=38）。
+- 主循环在锁存期间跳过触摸/UI/存储/渲染等一切可能访问 XIP 的服务，只保留
+  时基与 SWD 诊断，15 s 后受控复位。
+- `--inject-final-mmap` PASS：rc=38、latch=1、Flash 最终 SUS/BUSY 均为 0，
+  锁存后 `g_mark_refr` 在 0.4 s 内不增长（2200→2200），证明渲染已停止。
+- `--inject-timeout` 复测 PASS：rc=39、latch=1、最终状态未知。

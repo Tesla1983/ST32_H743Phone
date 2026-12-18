@@ -33,6 +33,11 @@
 #define BoardTasks_Add       us_impl_BoardTasks_Add
 #define BoardChat_Load       us_impl_BoardChat_Load
 #define BoardChat_Append     us_impl_BoardChat_Append
+#define BoardContacts_SaveAsync   us_impl_BoardContacts_SaveAsync
+#define BoardContacts_DeleteAsync us_impl_BoardContacts_DeleteAsync
+#define BoardTasks_SetDoneAsync   us_impl_BoardTasks_SetDoneAsync
+#define BoardTasks_AddAsync       us_impl_BoardTasks_AddAsync
+#define BoardChat_AppendAsync     us_impl_BoardChat_AppendAsync
 
 /* ---- 诊断量（DTCM .bss；SWD 可读，见 user_store.h）---- */
 volatile uint32_t g_db_rc      = 0xFFFFFFFFu;
@@ -1053,6 +1058,10 @@ int BoardTasks_Add(const char* text)
 
 /* ===================== 聊天记录 ===================== */
 
+/* 返回 1 并拷贝同路径尚未落盘的最新正文（由 Storage Service 队列定义在后面）。 */
+static int us_svc_latest_chat(const char* path, char* dst, uint32_t cap,
+                              uint32_t* out_len, uint32_t* out_gen);
+
 static void chat_path(char* out, uint32_t cap, const char* peer)
 {
     static const char pre[] = US_DIR "/CHAT_";
@@ -1091,7 +1100,14 @@ int BoardChat_Load(const char* peer, char* out, int n)
     if ((out == NULL) || (n <= 1)) { return -2; }
     out[0] = 0;
     chat_path(path, (uint32_t)sizeof(path), peer);
-    st = us_load(path, US_CHAT_NAME, US_BUF_MAX - 1u, &len, &gen);
+    if (us_svc_latest_chat(path, s_buf, US_BUF_MAX, &len, &gen) != 0)
+    {
+        st = US_ST_OK;                 /* 有待处理事务：读取最新内存快照，不触盘/恢复 */
+    }
+    else
+    {
+        st = us_load(path, US_CHAT_NAME, US_BUF_MAX - 1u, &len, &gen);
+    }
     if (st == US_ST_NF)
     {
         g_db_rc = 0u;
@@ -1206,16 +1222,11 @@ volatile uint32_t g_db_svc_done = 0;
 volatile uint32_t g_db_svc_fail = 0;
 volatile uint32_t g_db_svc_max_stage_us = 0;
 volatile uint32_t g_db_svc_stage_max_us[12];
-
-static uint32_t us_svc_pending_gen(const char* path, uint32_t current)
-{
-    uint32_t g = current, i;
-    for (i = 0u; i < US_SVC_QUEUE; i++)
-    {
-        if ((s_svc_jobs[i].busy != 0u) && (strcmp(s_svc_jobs[i].path, path) == 0)) { g++; }
-    }
-    return g;
-}
+volatile uint32_t g_db_svc_inject_stage = 0xFFFFFFFFu; /* 指定阶段强制失败一次；0xFFFFFFFF=关 */
+volatile uint32_t g_db_svc_last_fail_stage = 0xFFFFFFFFu;
+volatile uint32_t g_db_svc_dropped = 0;
+volatile uint32_t g_db_svc_pause = 0;       /* 诊断：1=暂停推进（测试队列满） */
+volatile uint32_t g_db_svc_clear_req = 0;   /* 诊断：1=丢弃队列并失效缓存 */
 
 static int us_svc_submit(uint8_t kind, const char* path, const char* name,
                          const char* body, uint32_t len, uint32_t gen)
@@ -1246,23 +1257,83 @@ static int us_svc_submit(uint8_t kind, const char* path, const char* name,
     return 0;
 }
 
+static UsSvcJob* us_svc_find_latest(const char* path)
+{
+    UsSvcJob* best = NULL;
+    uint32_t k;
+    for (k = 0u; k < s_svc_count; ++k)
+    {
+        uint32_t idx = ((uint32_t)s_svc_head + k) % US_SVC_QUEUE;
+        UsSvcJob* q = &s_svc_jobs[idx];
+        if ((q->busy != 0u) && (strcmp(q->path, path) == 0))
+        {
+            if ((best == NULL) || (q->gen >= best->gen)) { best = q; }
+        }
+    }
+    return best;
+}
+
+static uint32_t us_svc_next_gen(const char* path, uint32_t current)
+{
+    UsSvcJob* best = us_svc_find_latest(path);
+    uint32_t g = current;
+    if ((best != NULL) && (best->gen > g)) { g = best->gen; }
+    return g + 1u;
+}
+
+static int us_svc_latest_chat(const char* path, char* dst, uint32_t cap,
+                              uint32_t* out_len, uint32_t* out_gen)
+{
+    UsSvcJob* j = us_svc_find_latest(path);
+    if ((j == NULL) || (j->len >= cap)) { return 0; }
+    memcpy(dst, j->body, j->len);
+    dst[j->len] = 0;
+    *out_len = j->len;
+    *out_gen = j->gen;
+    return 1;
+}
+
 static void us_svc_gen_done(UsSvcJob* j)
 {
     if (j->kind == US_SVC_K_CONTACTS) { s_c_gen = j->gen; }
     else if (j->kind == US_SVC_K_TASKS) { s_t_gen = j->gen; }
 }
 
+static void us_svc_release_head(void)
+{
+    if (s_svc_count == 0u) { return; }
+    memset(&s_svc_jobs[s_svc_head], 0, sizeof(s_svc_jobs[s_svc_head]));
+    s_svc_head++;
+    if (s_svc_head >= US_SVC_QUEUE) { s_svc_head = 0u; }
+    s_svc_count--;
+}
+
 static void us_svc_fail(UsSvcJob* j, int rc)
 {
+    uint32_t fail_stage = (uint32_t)j->stage;
+
     if (s_svc_open != 0u) { (void)f_close(&s_svc_file); s_svc_open = 0u; }
     (void)us_unlink_if_exists(j->tmp);
+
+    /* 回滚：旧正式在 BAK，且新正式可能已改名/校验失败时，先删坏正式再恢复 BAK。
+     * 若新正式尚未改名（stage<10），正式缺失时直接把 BAK 改回正式。
+     * 回滚失败不重试覆盖，留给下次加载的 us_recover() 按 gen/CRC 恢复。 */
     if ((j->moved_bak != 0u) && (j->removed_bak == 0u))
     {
-        (void)f_rename(j->bak, j->path); /* 最后一道回滚，失败则由启动恢复兜底 */
+        if (fail_stage >= 10u) { (void)us_unlink_if_exists(j->path); }
+        (void)f_rename(j->bak, j->path);
     }
+
+    /* 内存缓存是乐观更新，事务失败后必须失效，让下次读取回到磁盘真值。 */
+    if (j->kind == US_SVC_K_CONTACTS) { s_nc = -1; }
+    else if (j->kind == US_SVC_K_TASKS) { s_nt = -1; }
+
     j->result = rc;
+    g_db_svc_last_fail_stage = fail_stage;
     g_db_rc = (uint32_t)FR_INT_ERR;
     g_db_svc_fail++;
+    g_db_svc_dropped++;            /* 终态失败：释放槽位，后续任务继续 */
+    us_svc_release_head();
 }
 
 /* 每拍只推进一阶段；返回 1 = 本拍执行过 FatFs 阶段。 */
@@ -1275,11 +1346,30 @@ static int us_service_step(void)
     UINT bw = 0u;
     uint32_t pg = 0u;
 
-    if ((s_svc_count == 0u) || (s_svc_head >= US_SVC_QUEUE)) { return 0; }
+    if (g_db_svc_clear_req != 0u)
+    {
+        g_db_svc_clear_req = 0u;
+        memset(s_svc_jobs, 0, sizeof(s_svc_jobs));
+        s_svc_head = 0u;
+        s_svc_count = 0u;
+        s_svc_open = 0u;
+        s_nc = -1;
+        s_nt = -1;                 /* 丢弃未落盘任务：内存缓存失效，下拍从盘重载 */
+        return 0;
+    }
+    if ((g_db_svc_pause != 0u) || (s_svc_count == 0u) || (s_svc_head >= US_SVC_QUEUE)) { return 0; }
     j = &s_svc_jobs[s_svc_head];
     st = (int)j->stage;
     t0 = us_perf_now();
     g_db_svc_ticks++;
+
+    /* 异步失败注入：在指定阶段执行前强制失败一次，用于验证终态释放与回滚。 */
+    if (g_db_svc_inject_stage == (uint32_t)j->stage)
+    {
+        g_db_svc_inject_stage = 0xFFFFFFFFu;
+        us_svc_fail(j, -4);
+        return 1;
+    }
 
     switch (j->stage)
     {
@@ -1368,10 +1458,7 @@ static int us_service_step(void)
         g_db_rc = 0u;
         j->result = 0;
         g_db_svc_done++;
-        memset(j, 0, sizeof(*j));             /* busy=0，槽位回到空闲池 */
-        s_svc_head++;
-        if (s_svc_head >= US_SVC_QUEUE) { s_svc_head = 0u; }
-        s_svc_count--;
+        us_svc_release_head();                /* 清零并释放槽位 */
         break;
     default:
         us_svc_fail(j, -4);
@@ -1391,8 +1478,9 @@ static int us_service_step(void)
 int BoardContacts_SaveAsync(int i, const char* name, const char* number)
 {
     char cn[US_NAME_MAX], cm[US_NUM_MAX];
+    UsContact oldc;
     uint32_t len = 0u, gen;
-    int idx, old_n, rc;
+    int idx, old_n, rc, had_old = 0;
 
     us_clean_copy(cn, sizeof(cn), name);
     us_clean_copy(cm, sizeof(cm), number);
@@ -1409,18 +1497,26 @@ int BoardContacts_SaveAsync(int i, const char* name, const char* number)
     {
         if (i >= s_nc) { g_db_rc = (uint32_t)FR_INVALID_PARAMETER; return -2; }
         idx = i;
+        oldc = s_contacts[idx];
+        had_old = 1;
     }
     us_copy(s_contacts[idx].name, sizeof(s_contacts[idx].name), cn);
     us_copy(s_contacts[idx].num,  sizeof(s_contacts[idx].num),  cm);
     rc = us_contacts_body(s_buf2, &len);
-    gen = us_svc_pending_gen(US_CONTACTS_PATH, s_c_gen) + 1u;
+    gen = us_svc_next_gen(US_CONTACTS_PATH, s_c_gen);
     if (rc == 0) { rc = us_svc_submit(US_SVC_K_CONTACTS, US_CONTACTS_PATH, US_CONTACTS_NAME, s_buf2, len, gen); }
-    if (rc != 0) { s_nc = old_n; return rc; }
+    if (rc != 0)
+    {
+        s_nc = old_n;
+        if (had_old != 0) { s_contacts[idx] = oldc; }
+        return rc;
+    }
     return idx;
 }
 
 int BoardContacts_DeleteAsync(int i)
 {
+    UsContact old_all[US_MAX_CONTACTS];
     uint32_t len = 0u, gen;
     int k, rc, old_n;
 
@@ -1428,12 +1524,18 @@ int BoardContacts_DeleteAsync(int i)
     if (contacts_unblock() != 0) { g_db_rc = (uint32_t)FR_DENIED; return -5; }
     if ((i < 0) || (i >= s_nc)) { return -2; }
     old_n = s_nc;
+    memcpy(old_all, s_contacts, sizeof(s_contacts));
     for (k = i; k + 1 < s_nc; ++k) { s_contacts[k] = s_contacts[k + 1]; }
     s_nc--;
     rc = us_contacts_body(s_buf2, &len);
-    gen = us_svc_pending_gen(US_CONTACTS_PATH, s_c_gen) + 1u;
+    gen = us_svc_next_gen(US_CONTACTS_PATH, s_c_gen);
     if (rc == 0) { rc = us_svc_submit(US_SVC_K_CONTACTS, US_CONTACTS_PATH, US_CONTACTS_NAME, s_buf2, len, gen); }
-    if (rc != 0) { s_nc = old_n; return rc; }
+    if (rc != 0)
+    {
+        s_nc = old_n;
+        memcpy(s_contacts, old_all, sizeof(s_contacts));
+        return rc;
+    }
     return 0;
 }
 
@@ -1449,7 +1551,7 @@ int BoardTasks_SetDoneAsync(int i, int done)
     old = s_tasks[i].done;
     s_tasks[i].done = (done != 0u) ? 1u : 0u;
     rc = us_tasks_body(s_buf2, &len);
-    gen = us_svc_pending_gen(US_TASKS_PATH, s_t_gen) + 1u;
+    gen = us_svc_next_gen(US_TASKS_PATH, s_t_gen);
     if (rc == 0) { rc = us_svc_submit(US_SVC_K_TASKS, US_TASKS_PATH, US_TASKS_NAME, s_buf2, len, gen); }
     if (rc != 0) { s_tasks[i].done = old; return rc; }
     return 0;
@@ -1458,6 +1560,7 @@ int BoardTasks_SetDoneAsync(int i, int done)
 int BoardTasks_AddAsync(const char* text)
 {
     char ct[US_TASK_MAX];
+    UsTask oldt;
     uint32_t len = 0u, gen;
     int idx, rc;
 
@@ -1467,13 +1570,14 @@ int BoardTasks_AddAsync(const char* text)
     if (tasks_unblock() != 0) { g_db_rc = (uint32_t)FR_DENIED; return -5; }
     if (s_nt >= (int)US_MAX_TASKS) { g_db_rc = (uint32_t)FR_DENIED; return -3; }
     idx = s_nt;
+    oldt = s_tasks[idx];
     us_copy(s_tasks[idx].text, sizeof(s_tasks[idx].text), ct);
     s_tasks[idx].done = 0;
     s_nt++;
     rc = us_tasks_body(s_buf2, &len);
-    gen = us_svc_pending_gen(US_TASKS_PATH, s_t_gen) + 1u;
+    gen = us_svc_next_gen(US_TASKS_PATH, s_t_gen);
     if (rc == 0) { rc = us_svc_submit(US_SVC_K_TASKS, US_TASKS_PATH, US_TASKS_NAME, s_buf2, len, gen); }
-    if (rc != 0) { s_nt--; return rc; }
+    if (rc != 0) { s_nt--; s_tasks[idx] = oldt; return rc; }
     return idx;
 }
 
@@ -1486,7 +1590,14 @@ int BoardChat_AppendAsync(const char* peer, const char* text)
     us_clean_copy(ct, sizeof(ct), text);
     if (ct[0] == 0) { g_db_rc = (uint32_t)FR_INVALID_PARAMETER; return -2; }
     chat_path(path, (uint32_t)sizeof(path), peer);
-    st = us_load(path, US_CHAT_NAME, US_BUF_MAX - 1u, &blen, &gen);
+    if (us_svc_latest_chat(path, s_buf, US_BUF_MAX, &blen, &gen) != 0)
+    {
+        st = US_ST_OK;               /* 同一会话已有待落盘事务：基于最新快照追加 */
+    }
+    else
+    {
+        st = us_load(path, US_CHAT_NAME, US_BUF_MAX - 1u, &blen, &gen);
+    }
     if ((st != US_ST_OK) && (st != US_ST_NF))
     {
         g_db_rc = (st == US_ST_IOERR) ? 0xFFFFFFFEu : (uint32_t)FR_INT_ERR;
@@ -1508,7 +1619,7 @@ int BoardChat_AppendAsync(const char* peer, const char* text)
         memcpy(s_buf2 + k, ct, cl); k += cl;
     }
     s_buf2[k++] = '\n'; s_buf2[k] = 0; len = k;
-    gen = us_svc_pending_gen(path, gen) + 1u;
+    gen = us_svc_next_gen(path, gen);
     rc = us_svc_submit(US_SVC_K_CHAT, path, US_CHAT_NAME, s_buf2, len, gen);
     return (rc == 0) ? 0 : -4;
 }
@@ -1545,6 +1656,11 @@ static int us_find_contact(const char* name)
 #undef BoardTasks_Add
 #undef BoardChat_Load
 #undef BoardChat_Append
+#undef BoardContacts_SaveAsync
+#undef BoardContacts_DeleteAsync
+#undef BoardTasks_SetDoneAsync
+#undef BoardTasks_AddAsync
+#undef BoardChat_AppendAsync
 
 void user_store_poll(void)
 {
@@ -1834,10 +1950,12 @@ void user_store_poll(void)
                 {
                     (void)us_svc_submit(US_SVC_K_TASKS, US_TASKS_PATH, US_TASKS_NAME,
                                         s_buf2, len,
-                                        us_svc_pending_gen(US_TASKS_PATH, s_t_gen) + 1u);
+                                        us_svc_next_gen(US_TASKS_PATH, s_t_gen));
                 }
             }
             chat_path(path, (uint32_t)sizeof(path), "13900056789");
+            (void)f_unlink(path);
+            chat_path(path, (uint32_t)sizeof(path), "13900056790");
             (void)f_unlink(path);
             g_db_test_res[0] = (uint32_t)(ci >= 0 ? 1u : 0u);
             g_db_test_res[1] = (uint32_t)(ti >= 0 ? 1u : 0u);
@@ -1873,6 +1991,62 @@ void user_store_poll(void)
         g_db_test_res[1] = (uint32_t)s_nt;
         g_db_test_res[2] = g_db_recover;
         break;
+    case 22u:
+        /* R8 队列满回滚：暂停服务，先用 4 个聊天任务填满队列，再验证
+         * 联系人编辑/删除、待办新增/勾选在入队失败后内存缓存完整恢复。 */
+        {
+            char on[US_NAME_MAX], onum[US_NUM_MAX], gn[US_NAME_MAX], gnum[US_NUM_MAX];
+            char ot[US_TASK_MAX], gt[US_TASK_MAX];
+            int od = 0, gd = 0, c0, t0, r;
+            uint32_t i2;
+            g_db_svc_pause = 1u;
+            for (i2 = 0u; i2 < 4u; ++i2)
+            {
+                char msg[16];
+                snprintf(msg, sizeof(msg), "filler%d", (int)i2);
+                (void)BoardChat_AppendAsync("13900056799", msg);
+            }
+            contacts_ensure(); tasks_ensure();
+            c0 = s_nc; t0 = s_nt;
+            g_db_test_res[7] = (uint32_t)((c0 > 0) && (t0 > 0)) ? 1u : 0u;
+            if ((c0 > 0) && (t0 > 0))
+            {
+                (void)BoardContacts_Get(0, on, (int)sizeof(on), onum, (int)sizeof(onum));
+                r = BoardContacts_SaveAsync(0, "QUEUE_FULL_SHOULD_FAIL", "000");
+                g_db_test_res[0] = (uint32_t)r;
+                (void)BoardContacts_Get(0, gn, (int)sizeof(gn), gnum, (int)sizeof(gnum));
+                g_db_test_res[1] = ((r == -6) && (strcmp(on, gn) == 0) &&
+                                    (strcmp(onum, gnum) == 0) && (s_nc == c0)) ? 1u : 0u;
+                r = BoardContacts_DeleteAsync(0);
+                g_db_test_res[2] = ((r == -6) && (s_nc == c0)) ? 1u : 0u;
+                (void)BoardTasks_Get(0, ot, (int)sizeof(ot), &od);
+                r = BoardTasks_AddAsync("QUEUE_FULL_TASK");
+                g_db_test_res[3] = ((r == -6) && (s_nt == t0)) ? 1u : 0u;
+                r = BoardTasks_SetDoneAsync(0, od ? 0 : 1);
+                (void)BoardTasks_Get(0, gt, (int)sizeof(gt), &gd);
+                g_db_test_res[4] = ((r == -6) && (gd == od) && (strcmp(ot, gt) == 0)) ? 1u : 0u;
+            }
+            g_db_svc_clear_req = 1u;   /* 丢弃填队列任务并失效缓存 */
+            g_db_svc_pause = 0u;
+        }
+        break;
+    case 23u:
+        /* R8 同一会话连续异步追加 3 条：提交后立即读取应看到全部 3 条快照。 */
+        g_db_test_res[0] = (uint32_t)BoardChat_AppendAsync("13900056790", "连续消息一");
+        g_db_test_res[1] = (uint32_t)BoardChat_AppendAsync("13900056790", "连续消息二");
+        g_db_test_res[2] = (uint32_t)BoardChat_AppendAsync("13900056790", "连续消息三");
+        g_db_test_res[3] = (uint32_t)BoardChat_Load("13900056790", s_buf2, 512);
+        g_db_test_res[4] = (strstr(s_buf2, "连续消息一") != NULL) ? 1u : 0u;
+        g_db_test_res[5] = (strstr(s_buf2, "连续消息二") != NULL) ? 1u : 0u;
+        g_db_test_res[6] = (strstr(s_buf2, "连续消息三") != NULL) ? 1u : 0u;
+        break;
+    case 24u:
+        /* R8 冷复位后复核连续消息全部落盘。 */
+        g_db_test_res[0] = (uint32_t)BoardChat_Load("13900056790", s_buf2, 512);
+        g_db_test_res[1] = (strstr(s_buf2, "连续消息一") != NULL) ? 1u : 0u;
+        g_db_test_res[2] = (strstr(s_buf2, "连续消息二") != NULL) ? 1u : 0u;
+        g_db_test_res[3] = (strstr(s_buf2, "连续消息三") != NULL) ? 1u : 0u;
+        break;
     default:
         g_db_test_res[0] = 0xFFFFFFFFu;
         break;
@@ -1890,6 +2064,11 @@ void user_store_poll(void)
 #undef BoardTasks_Add
 #undef BoardChat_Load
 #undef BoardChat_Append
+#undef BoardContacts_SaveAsync
+#undef BoardContacts_DeleteAsync
+#undef BoardTasks_SetDoneAsync
+#undef BoardTasks_AddAsync
+#undef BoardChat_AppendAsync
 
 /* 手写包装，避免宏参数里的类型逗号被当成多个实参。 */
 #define US_WRAP_BEGIN uint32_t _t = us_perf_now(); int _r =
@@ -1915,3 +2094,15 @@ int BoardChat_Load(const char* peer, char* out, int n)
 { US_WRAP_BEGIN us_impl_BoardChat_Load(peer, out, n); US_WRAP_END }
 int BoardChat_Append(const char* peer, const char* text)
 { US_WRAP_BEGIN us_impl_BoardChat_Append(peer, text); US_WRAP_END }
+
+/* UI 实际调用的是 Async 入口，同样计入回调耗时诊断。 */
+int BoardContacts_SaveAsync(int i, const char* name, const char* number)
+{ US_WRAP_BEGIN us_impl_BoardContacts_SaveAsync(i, name, number); US_WRAP_END }
+int BoardContacts_DeleteAsync(int i)
+{ US_WRAP_BEGIN us_impl_BoardContacts_DeleteAsync(i); US_WRAP_END }
+int BoardTasks_SetDoneAsync(int i, int done)
+{ US_WRAP_BEGIN us_impl_BoardTasks_SetDoneAsync(i, done); US_WRAP_END }
+int BoardTasks_AddAsync(const char* text)
+{ US_WRAP_BEGIN us_impl_BoardTasks_AddAsync(text); US_WRAP_END }
+int BoardChat_AppendAsync(const char* peer, const char* text)
+{ US_WRAP_BEGIN us_impl_BoardChat_AppendAsync(peer, text); US_WRAP_END }

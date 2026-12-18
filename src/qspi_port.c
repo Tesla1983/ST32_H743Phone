@@ -803,6 +803,16 @@ static void qspi_sus_finish(void)
     uint32_t inj = g_qspi_sus_inject;
     int rc, safe = 0;
 
+    /* 异常可能发生在 mmap 态（如 XIP 读失配/退出映射失败）：清理前必须先
+     * 回到 indirect，否则状态寄存器命令会发在映射模式下，可能触发总线故障。 */
+    if (qspi_exit_mmap() != QSPI_OK)
+    {
+        qspi_sus_record_cleanup_error(18u);
+        g_qspi_fault_latch = 1u;
+        g_qspi_fault_at_ms = HAL_GetTick();
+        return;
+    }
+
     /* 有限次状态收敛：读 SR → 必要时 Resume → 等 BUSY → 再读 SR。
      * 只有最后一次 SR 明确显示 BUSY=0/SUS=0 才允许恢复 XIP 映射。 */
     for (attempt = 0u; (attempt < 3u) && (safe == 0); attempt++)
@@ -871,7 +881,13 @@ static void qspi_sus_finish(void)
         return;
     }
 
-    if (qspi_enter_mmap() != QSPI_OK) { qspi_sus_record_cleanup_error(38u); }
+    if (((inj & 0x2000u) != 0u) || (qspi_enter_mmap() != QSPI_OK))
+    {
+        /* Flash 已安全但控制器映射未恢复：同样属于不可继续 XIP 的故障。 */
+        qspi_sus_record_cleanup_error(38u);
+        g_qspi_fault_latch = 1u;
+        g_qspi_fault_at_ms = HAL_GetTick();
+    }
 }
 
 int qspi_split_write_busy(void)
@@ -892,7 +908,7 @@ int qspi_suspend_probe(uint32_t mode)
 
     g_qspi_sus_cnt++;
     g_qspi_sus_mode  = mode;
-    g_qspi_sus_inject = ((mode & 0x80000000u) != 0u) ? 0u : (mode & 0x1F00u);
+    g_qspi_sus_inject = ((mode & 0x80000000u) != 0u) ? 0u : (mode & 0x3F00u);
     g_qspi_sus_resume_seen = 0;
     g_qspi_sus_final_sus  = 0xFFu;
     g_qspi_sus_final_busy = 0xFFu;
@@ -963,8 +979,20 @@ int qspi_suspend_probe(uint32_t mode)
                        (0u << 6) | (ADDR_WIDTH_24BIT << 4) | (1u << 2) | (1u << 0), 0u);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 14u; goto out; }
 
-    /* ④ 给擦除一点启动时间，再挂起；BUSY 必须先置位，75h 才会被接受。 */
-    qspi_sus_us_delay(100u);
+    /* ④ 先有界等待芯片真正进入 BUSY，再发挂起：固定 100us 在个别板态下
+     * 会早于 BUSY 置位，导致 75h 被忽略（rc=12）。 */
+    {
+        uint32_t busy_guard = 1000u;
+        uint8_t bsr1, bsr2;
+        do
+        {
+            rc = qspi_read_status(&bsr1, &bsr2);
+            if (rc != QSPI_OK) { g_qspi_sus_rc = 27u; goto out; }
+            if ((bsr1 & 0x01u) != 0u) { break; }
+            qspi_sus_us_delay(10u);
+        } while (--busy_guard != 0u);
+        if ((bsr1 & 0x01u) == 0u) { g_qspi_sus_rc = 14u; goto out; }
+    }
     rc = qspi_send_cmd(CMD_ERASE_SUSPEND, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 15u; goto out; }
     qspi_sus_us_delay(30u);

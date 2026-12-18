@@ -97,6 +97,7 @@ def one_mask(idx, base, mask, expect_rc, expect_latch):
     """通用注入：mode bit8..12 分别模拟 mmap/Resume/状态/退出/BUSY 故障。"""
     print("\n--- 第 %d 次注入 mode=0x%x ---" % (idx, mask))
     bench.wr("g_qspi_fault_latch", [0])
+    refr0 = bench.rd("g_mark_refr")[0] if "g_mark_refr" in bench.T else -1
     bench.wr("g_qspi_sus_probe", [mask])
     t0 = time.time()
     while time.time() - t0 < 4.0:
@@ -113,7 +114,17 @@ def one_mask(idx, base, mask, expect_rc, expect_latch):
     if ok and latch == 0:
         ok = (fsus == 0 and fbusy == 0)
     if ok and latch != 0:
-        ok = (fsus == 0xFF and fbusy == 0xFF)
+        if mask == 0x2000:
+            # Flash 状态已安全，仅控制器最终 mmap 恢复失败
+            ok = (fsus == 0 and fbusy == 0)
+            # 以“已观察到 latch=1”后的渲染计数为基线，再观察 0.4 s 是否继续增长
+            refr_a = bench.rd("g_mark_refr")[0] if "g_mark_refr" in bench.T else -1
+            time.sleep(0.4)
+            refr_b = bench.rd("g_mark_refr")[0] if "g_mark_refr" in bench.T else -1
+            print("[证据] 故障锁存后渲染停止：g_mark_refr %d -> %d" % (refr_a, refr_b))
+            ok = ok and (refr_b == refr_a)
+        else:
+            ok = (fsus == 0xFF and fbusy == 0xFF)
     print("[%s] 注入结果符合预期" % ("PASS" if ok else "FAIL"))
     return ok
 
@@ -222,6 +233,7 @@ def main():
     inject_hard = "--inject-hard" in sys.argv
     inject_exit = "--inject-exit" in sys.argv
     inject_timeout = "--inject-timeout" in sys.argv
+    inject_final_mmap = "--inject-final-mmap" in sys.argv
     ab_mode = None
     if "--ab" in sys.argv:
         w_ms = int(sys.argv[sys.argv.index("--ab") + 1])
@@ -245,6 +257,12 @@ def main():
             continue
         if inject_timeout:
             if not one_mask(i, base, 0x1000, 39, 1):
+                ok = False
+            time.sleep(16.0)
+            base = snap()
+            continue
+        if inject_final_mmap:
+            if not one_mask(i, base, 0x2000, 38, 1):
                 ok = False
             time.sleep(16.0)
             base = snap()

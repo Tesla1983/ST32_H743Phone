@@ -136,3 +136,18 @@ Storage Service 只改用户数据写路径；图库/BT/音频并发结论沿用
 | `qspi_boot_sus_cnt/rc` | 复位后 1 / 0（成功恢复遗留挂起） |
 | `img_slice_check.py` | PASS：26 切片、52 ms、像素失配 0、去重 rc=17 |
 | `jpeg_check.py` | PASS：240×180/284×230 误差 3.51/3.61，640×480 rc=7 |
+
+## 8. R8 Storage Service / QSPI 专项回归（bin `b31ef380…` / 1,726,104 B）
+
+| 用例 | 结果 |
+|---|---|
+| `storage_service_edge_check.py` | PASS：队列满四项回滚；stage5 失败后 done+2/fail+1/dropped+1，后续任务落盘；同会话连续 3 条冷复位后全在 |
+| `storage_service_check.py` | PASS：Async 回调 2.74~2.88 ms；单阶段常见 10~15 ms，介质抖动出现过 20~57 ms（WARN，硬闸门 <100 ms）；三事务零失败、冷复位保持 |
+| `bak_ioerr_check.py` / `user_data_check.py` | PASS：BAK IOERR 保留现场、事务 stage1/2/3、BAK 回滚、坏文件/IO 封锁全部保持 |
+| QSPI 全部注入 | PASS：正常、挂起后 mmap 失败、退出映射失败、Resume+状态失败、BUSY 不清、最终 mmap 失败；最终失败 rc=38 latch=1、最终 SUS/BUSY=0、锁存后 `g_mark_refr` 2200→2200 停止渲染 |
+| 探测稳定性 | 改为有界等待 BUSY=1 后发 75h；正常探测 `--repeat 2` PASS，消除偶发 rc=12 |
+| 清库 / 图像 | `img_slice_check` PASS（26/52ms/失配0/去重17）；`jpeg_check` PASS |
+| 完整蓝牙并发 / 录音并发 | 蓝牙四重并发 PASS（音频三类欠载0、图库+2、57,654 B 正确）；录音+BT PASS（BT 104,774 B 正确、录音无错/采集无丢失）|
+| 尺寸 / 哈希 / 宿主 13/13 / 语言键 / 镜像 | PASS：FLASH 82.31%、heap0 37,288 B；板上 1,726,104 B 全量一致 |
+
+说明：`g_bt_crc_bad` 仍有 +4~+5（重传兜住，WARN）；其余项无失败。

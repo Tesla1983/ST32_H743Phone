@@ -251,10 +251,10 @@ static int img_idx_wipe(void)
     {
         q = qspi_erase_sector(IMG_IDX_ADDR / IMG_BLK);
         if (q != QSPI_OK) { continue; }
-        q = qspi_read(s_blk, IMG_IDX_ADDR, 16u);
+        q = qspi_read(s_blk, IMG_IDX_ADDR, IMG_BLK);
         if (q != QSPI_OK) { continue; }
-        for (i = 0u; i < 16u; ++i) { if (s_blk[i] != 0xFFu) { break; } }
-        if (i == 16u) { return QSPI_OK; }
+        for (i = 0u; i < IMG_BLK; ++i) { if (s_blk[i] != 0xFFu) { break; } }
+        if (i == IMG_BLK) { return QSPI_OK; }
     }
     return (q != QSPI_OK) ? q : QSPI_ERR_COMM;
 }

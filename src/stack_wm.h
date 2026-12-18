@@ -11,6 +11,7 @@ void stack_wm_sample(void);
 extern volatile uint32_t g_stack_wm_min_free_bytes;
 extern volatile uint32_t g_stack_wm_last_free_bytes;
 extern volatile uint32_t g_stack_wm_samples;
-extern volatile uint32_t g_stack_wm_overflow;
+extern volatile uint32_t g_stack_wm_saturated; /* 1=采样到达填充上限，实际余量≥测量范围 */
+extern volatile uint32_t g_stack_wm_overflow;  /* 1=哨兵触底或 SP 到底部，真溢出 */
 
 #endif

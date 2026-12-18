@@ -82,7 +82,6 @@ def main():
             fails.append(name)
 
     done0 = rd1("g_bt_done")
-    bytes0 = rd1("g_bt_bytes")
     crc0 = rd1("g_bt_crc_bad") if "g_bt_crc_bad" in bench.T else 0
     rec_files0 = rd1("g_rec_files") if "g_rec_files" in bench.T else 0
     wr1("g_bt_recv_w", BW)
@@ -147,7 +146,7 @@ def main():
     rec_wmax = rd1("g_rec_write_ms_max")
     cap_lost = rd1("g_cap_lost") if "g_cap_lost" in bench.T else -1
     cap_ovr = rd1("g_cap_ovr") if "g_cap_ovr" in bench.T else -1
-    bt_bytes = rd1("g_bt_bytes") - bytes0
+    bt_bytes = rd1("g_bt_bytes")   # 每次会话 reset_session 清零 s_recv，完成值即本次字节
     bt_rc = s32(rd1("g_bt_rc"))
     bt_err = rd1("g_bt_err")
     crc_d = (rd1("g_bt_crc_bad") - crc0) if "g_bt_crc_bad" in bench.T else 0
