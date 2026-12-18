@@ -38,6 +38,8 @@ __pycache__/
 .idea/
 *.swp
 .DS_Store
+# WorkBuddy 白板会话产物（非工程源码，不入库）
+*.miora
 Thumbs.db
 
 # ---------- 例外：固件构建输入必须入库 ----------
