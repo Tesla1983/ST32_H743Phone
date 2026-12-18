@@ -71,3 +71,12 @@
 | R3-P1-B | **存储异常与掉电恢复测试** | 图库索引加 CRC14 + 结构校验（坏条目按空槽、旧格式 flags=0x0001 兼容）；修 `pick_new_note` 把 f_stat I/O 错误当空号导致覆盖旧笔记；`g_img_inj_*` / `g_fs_io_fail` 故障注入；`tools/storage_recovery_check.py` 4 组用例板上全 PASS（坏条目拒收/旧格式兼容、导入中途复位、卡上半截文件、FatFs I/O 注入自愈），详见 `docs/STORAGE_RECOVERY.md` | ✅ 已实施（2026-12-18） |
 | R3-P1-C | **JPEG 大图长图切片耗时优化** | 4 KB 扇区写拆两拍（`qspi_write_begin` 擦除 / `qspi_write_prog` 页编程，BMP/JPEG 状态机各加 `wr_stage`）；去重前置到写索引之前（消除 rc=17 时同拍两次擦除 ≈98 ms）；音频泵每拍最多补两块并补齐残余（擦写拍 50~63 ms 时环不再累积下降）。实测：JPEG 284×230 切片 49~51 ms、擦 47~49 / 写 7~8 ms；重复导入 50 ms（修前 97~98）；`img_slice_check` PASS（26 拍/51 ms/像素 0 失配）、`jpeg_check` PASS（误差与改前一致）、`loop_concurrency_check --no-bt` PASS（音频欠载 0）；详见 `docs/MAIN_LOOP_LATENCY_PLAN.md` §9 | ✅ 已实施（2026-12-18） |
 | R3-P1-D | **真实功能：联系/任务持久化 + 聊天应用** | 新增 `src/user_store.c/.h` + `BoardContacts_*/BoardTasks_*/BoardChat_*`：TF 卡 `/YMGUI/DATA/*.TXT` 文本存储（TMP+改名原子写、坏行忽略/回退默认、SRAM2 缓冲不挤 heap0）；待办可自定义新增并持久化文本/勾选；通讯录支持增删改/翻页/搜索（最多 8 条）；「短信」改「聊天」按对象保存会话历史并只读回看（如实标注不联网发送）；宿主内存桩 + `phone_selftest.inc` 同步；`tools/user_data_check.py` 板端实测（写入/重载/掉电重启保持/清理）全 PASS，`docs/USER_DATA_STORAGE.md` | ✅ 已实施（2026-12-18） |
+
+## 第四轮 P0（数据完整性与全系统并发，2026-12-18）
+
+| # | 项 | 动作 / 验收 | 状态 |
+|---|---|---|---|
+| R4-P0-1 | **用户数据事务写与掉电恢复** | `user_store` 格式升 v2（gen + 头 + 正文 CRC32）；写 TMP → f_sync/f_close 检查 → 回读校验 → 旧正式改 BAK → TMP 改正式 → 再校验 → 删 BAK；启动扫描 正式/.TMP/.BAK 选代数最高且有效者恢复；旧 v1 兼容。`g_db_inj_stage=1/2/3` 阶段注入 + 复位 + `g_db_recover` 验证，以及半截 TMP 忽略、BAK 回滚用例全 PASS（见 `docs/USER_DATA_STORAGE.md`） | ✅ 已实施（2026-12-18） |
+| R4-P0-2 | **读取错误状态区分与防覆盖** | `US_ST_OK/NF/CORRUPT/IOERR`（`g_db_status`）；通讯录/待办读错显示默认但封锁保存（返回 -5），保存前重试恢复；聊天读错 Load/Append 均负值拒绝、绝不重建截断历史；`g_db_inj_io` 注入读错验证不覆盖原文件 | ✅ 已实施（2026-12-18） |
+| R4-P0-3 | **四重并发与全矩阵实测** | 补 `--jpg` + 新增 `rec_bt_concurrency.py` / `bt_failover_check.py` / `storage_audio_concurrency.py`；音乐+JPEG+触摸、音乐+JPEG+蓝牙+触摸、录音+蓝牙、蓝牙中 SPI 失联、用户数据+音乐全 PASS，音频/采集欠载 0、文件与图库校验正确；`g_bt_crc_bad` 重传与导入卡顿按 WARN 如实记录（`docs/CONCURRENCY_MATRIX.md`） | ✅ 已实施（2026-12-18） |
+| R4-P0-4 | **CI 翻译表检查 + 尺寸文档统一** | `tools/check_lang_keys.py` 未引用条目降为提示（rc=0）、缺键仍 rc=1；workflow `host-check` job 新增翻译键检查步骤；`SIZE_BUDGET.md` / `USER_DATA_STORAGE.md` 数字统一到当前固件（FLASH 1,714,376 B 81.75%、heap0 37,624 B、SRAM2 93,904 B） | ✅ 已实施（2026-12-18） |

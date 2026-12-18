@@ -2,15 +2,19 @@
  * 本机用户数据持久化（通讯录 / 待办 / 聊天记录）—— P1-D，2026-12-18
  *
  * 存哪：TF 卡 FatFs，目录 /YMGUI/DATA/（与 /YMGUI/NOTE、/YMGUI/PIC 同级）。
- *   CONTACTS.TXT   "YMCONTACTS,1\n" + 每行 "姓名\t号码\n"（最多 8 条）
- *   TASKS.TXT      "YMTASKS,1\n"    + 每行 "0|1\t任务文本\n"（最多 5 条）
- *   CHAT_<号码>.TXT "YMCHAT,1\n"    + 每行 "me\t消息文本\n"（每个会话对象一份）
+ *   CONTACTS.TXT   "YMCONTACTS,2,<gen>,<CRC32>,<len>\n" + 每行 "姓名\t号码\n"（最多 8 条）
+ *   TASKS.TXT      "YMTASKS,2,<gen>,<CRC32>,<len>\n"    + 每行 "0|1\t任务文本\n"（最多 5 条）
+ *   CHAT_<号码>.TXT "YMCHAT,2,<gen>,<CRC32>,<len>\n"    + 每行 "me\t消息文本\n"（每个会话对象一份）
  *
- * 为什么用文本而不是结构体：UTF-8 原样进出（与笔记同一取舍）；行分隔解析不依赖
- * 编译器的结构体对齐/填充；卡拔到 PC 上也能直接看（英文/UTF-8）。
- * 为什么写盘走"先写 .TMP → 删旧 → 改名"：避免写到一半掉电把原文件写坏（P1-B 的
- * 同一套容错思路）。读取时：文件缺失/头不对/行截断（无换行尾）一律忽略或回退默认，
- * 绝不因卡上数据半截让 UI 崩。写入前把文本里的 \t / \r / \n 替换成空格，防行结构被注入。
+ * P0 加固（2026-12-18）：
+ *   1) 事务写：写 .TMP → f_sync/f_close 检查 → 回读校验 → 旧正式改名 .BAK →
+ *      .TMP 改名正式 → 再校验 → 删 .BAK。启动/加载前扫描 正式/.TMP/.BAK，
+ *      选代数最高且校验通过的恢复；半截 .TMP 被忽略清理。
+ *   2) 读状态明确区分：OK / NOT_FOUND / CORRUPT / IO_ERROR。I/O 或校验失败
+ *      绝不回退默认后允许保存覆盖：显示默认但封锁写入（返回 -5），直到恢复成功；
+ *      聊天读取失败时 Append 返回 -5，不重建截断历史。
+ *   3) 旧 v1 文件（"<NAME>,1\n" + 正文，无 CRC/代数）仍可读，下次保存升级为 v2。
+ *      正文里的 \t / \r / \n 写入前替换成空格，防行结构被注入。
  *
  * ⚠ 缓冲放 SRAM2（.bss_sram2）：DTCM 的 heap0 只剩 ~6 KB 运行时余量且预算闸门
  *   要求 heap0 ≥ 36 KB；把 2 KB 读写缓冲 + 缓存挪出 DTCM，不挤 UI 堆。
@@ -29,11 +33,23 @@
 #define US_TASK_MAX     40u
 #define US_CHAT_BUF     1024u /* 单次聊天记录读取/显示上限（字节） */
 
+/* 文件读取/校验状态（g_db_status） */
+#define US_ST_OK        0u
+#define US_ST_NF        1u    /* 文件确实不存在 */
+#define US_ST_CORRUPT   2u    /* 存在但格式/CRC/长度不对 */
+#define US_ST_IOERR     3u    /* 卡读写/挂载异常 */
+
 /* ---- 诊断（DTCM .bss，SWD 可读，验收脚本用）---- */
-extern volatile uint32_t g_db_rc;      /* 最近一次存储操作结果：0=成功，<0=错误（-1 挂载/-2 参数/-3 满/-4 卡写失败） */
-extern volatile uint32_t g_db_bytes;   /* 最近一次读/写文件的字节数 */
-extern volatile uint32_t g_db_loads;   /* 从卡上成功加载次数（惰性加载触发计数） */
-extern volatile uint32_t g_db_saves;   /* 成功写盘次数 */
+extern volatile uint32_t g_db_rc;       /* 最近一次存储操作结果：0=成功，<0=错误（-1 挂载/-2 参数/-3 满/-4 卡写失败/-5 存储异常封锁） */
+extern volatile uint32_t g_db_bytes;    /* 最近一次读/写文件的字节数 */
+extern volatile uint32_t g_db_loads;    /* 从卡上成功加载次数（惰性加载触发计数） */
+extern volatile uint32_t g_db_saves;    /* 成功写盘次数 */
+extern volatile uint32_t g_db_status;   /* 最近一次加载状态 US_ST_* */
+extern volatile uint32_t g_db_gen;      /* 最近一次成功写/读的代数 */
+extern volatile uint32_t g_db_recover;  /* 启动恢复（提升 TMP / 回滚 BAK）次数 */
+extern volatile uint32_t g_db_inj_stage;/* 事务阶段注入：1=TMP 写完 / 2=已转 BAK / 3=已替换未删 BAK */
+extern volatile uint32_t g_db_inj_hit;  /* 本次注入命中阶段（非 0 时调用方不自动重载，测试随后复位） */
+extern volatile uint32_t g_db_inj_io;   /* 1=强制读返回 I/O 错误（防覆盖测试） */
 
 /* ---- 通讯录 ----
  * Count/Get 只读缓存（首次调用惰性从卡加载；缺失则给默认 4 条）。
@@ -71,6 +87,15 @@ int  BoardChat_Append(const char* peer, const char* text);
  *       [3]=最后一条待办文本是测试任务 [4]=测试会话读取字节数
  *       [5]=会话内容含 "P1-D" [6]=测试联系人存在且号码正确
  *   9 = 清理测试数据（删除测试联系人/任务/会话文件后重载），res[0..1]=恢复后的条数
+ *   6 = 读回联系人状态 res[0]=条数 [1]=代数 [2]=封锁 [3]=恢复计数 [4]=测试联系人下标
+ *   7 = 追加「事务测试任务」，res[0]=下标 [1]=条数 [2]=代数 [3]=恢复计数
+ *   8 = 读回待办状态 res[0]=条数 [1]=代数 [2]=封锁 [3]=末条是事务测试任务 [4]=done
+ *  10 = 写坏聊天会话 13900000088 并试 Load/Append/再 Load（应全部 <0，不覆盖）
+ *  11 = 清理聊天 13900000088 文件
+ *  12 = 生成半截 TASKS.TXT.TMP 并重载（应忽略并清理，正式不变）
+ *  13 = 正式改名 BAK + 写坏 TMP 后重载（应从 BAK 恢复并清理坏 TMP）
+ *  14 = 注入读 I/O 错误并重载：显示默认但封锁，保存/追加返回 -5（不覆盖）
+ *  15 = 撤销读错误注入并重载：恢复基线
  * 这些钩子只在 g_db_test 非 0 时执行，常态零行为。 */
 extern volatile uint32_t g_db_test;
 extern volatile uint32_t g_db_test_res[8];

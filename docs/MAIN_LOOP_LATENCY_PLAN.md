@@ -316,3 +316,24 @@ python tools/loop_concurrency_check.py --keep-gallery   # 不清空图库（计�
 
 备注：`g_perf_svc_ms_max` 的 WAV 由改前 14~20 ms 升到 26 ms（长拍后补两块、SD 读 2 次），
 换来连续擦写期间环不再下降；WAV 不在热路径（>2 ms 计数只作 WARN，不判 FAIL）。
+
+---
+
+## 10. P0 并发矩阵补齐（2026-12-18）
+
+第三轮评审指出的"四重并发尚未真跑"已在上板补齐，详细结果、脚本与 WARN 口径见
+`docs/CONCURRENCY_MATRIX.md`。摘要：
+
+- `loop_concurrency_check.py` 新增 `--jpg`（JPEG 手动导入），默认即音乐 + 导入 + 蓝牙 + 触摸；
+  JPEG 284×230 → 84~85 切片、切片 max 49~52 ms、音频三类欠载增量均 0；
+- 四重并发（音乐 + JPEG + 蓝牙收文件 + 触摸）：BT 102,198/102,198 B、导入成功、图库 +2，
+  音频欠载 0；`g_bt_crc_bad` 增量为 5~13（单跑也 +3，重传兜住，按 WARN 记）；
+- 新增 `tools/rec_bt_concurrency.py`（录音 + 蓝牙同时写卡）：录音 2.6 MB，
+  `werr=0`、`cap_lost=0`、`hdr_ok=1`、BT 导入成功；
+- 新增 `tools/bt_failover_check.py`（蓝牙传输中 SPI 失联）：降级 +1、会话 3.2 s 完成、
+  bytes 36,918/36,918、导入成功、撤销后恢复 +1；
+- 新增 `tools/storage_audio_concurrency.py`（音乐中用户数据事务写）：saves +5、
+  数据一致、音频欠载 0。
+
+体验项仍保留：导入窗口 `g_tick_ms_max` 59~82 ms、`over20` 30~50 拍（QSPI 擦除 47~49 ms
+仍是单拍大头），属 P2 体验优化（预擦除/擦除挂起），不影响音频与数据正确性。

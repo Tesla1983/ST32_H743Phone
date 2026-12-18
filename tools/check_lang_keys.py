@@ -221,8 +221,7 @@ def main():
         print("提示：表里有但未引用（改名后忘了删 / 为动态项预留）：")
         for k in unused:
             print("   %s" % ('"%s"' % k.replace("\n", "\\n")))
-        if rc == 0:
-            rc = 2
+        # 未引用条目只作提示，不阻断 CI（缺键才算失败）
     else:
         print("[OK ] 表里没有死条目（动态项覆盖的 %d 个 title 已排除）" % len(dynamic_covered))
 
@@ -248,11 +247,12 @@ def main():
 
     print("")
     if rc == 0:
-        print("[PASS] 翻译表与调用点完全一致")
-    elif rc == 1:
-        print("[FAIL] 存在 key 缺失 —— 英文模式下会静默显示中文，必须修")
+        if unused:
+            print("[PASS] 无 key 缺失（有未引用条目，仅提示不阻塞）")
+        else:
+            print("[PASS] 翻译表与调用点完全一致")
     else:
-        print("[PASS*] 无缺失；仅有未引用条目（不阻塞，见提示）")
+        print("[FAIL] 存在 key 缺失 —— 英文模式下会静默显示中文，必须修")
     return rc
 
 

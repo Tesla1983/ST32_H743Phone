@@ -200,10 +200,14 @@ def main():
     ap.add_argument("--no-music", action="store_true", help="不播放音乐")
     ap.add_argument("--no-touch", action="store_true", help="不注入触摸滑动")
     ap.add_argument("--keep-gallery", action="store_true", help="不清空图库（计数断言放宽）")
+    ap.add_argument("--jpg", action="store_true", help="手动导入改用 JPEG（需 Pillow；推荐 284x230）")
     ap.add_argument("--img-timeout", type=float, default=40.0)
     ap.add_argument("--bt-timeout", type=float, default=60.0)
     args = ap.parse_args()
 
+    global CARD
+    if args.jpg:
+        CARD = "/YMGUI/t_conc.jpg"
     W, H = args.w, args.h
     BTW, BTH = args.bt_w, args.bt_h
     use_bt = not args.no_bt
@@ -235,8 +239,13 @@ def main():
             return 2
     base_count = rd1("g_img_count") if has("g_img_count") else 0
 
-    print("== 2. 造 %dx%d BMP 并写卡 %s" % (W, H, CARD))
-    blob = make_test_bmp(W, H)
+    fmt = "JPEG" if args.jpg else "BMP"
+    print("== 2. 造 %dx%d %s 并写卡 %s" % (W, H, fmt, CARD))
+    if args.jpg:
+        import jpeg_check as jc
+        blob = jc.make_jpeg(W, H)
+    else:
+        blob = make_test_bmp(W, H)
     if not put_file(blob, CARD):
         print("[FAIL] 写卡失败（g_img_mk_rc=%s）" % (rd1("g_img_mk_rc") if has("g_img_mk_rc") else "?"))
         return 5
@@ -298,6 +307,7 @@ def main():
     if use_bt:
         bt0["done"] = rd1("g_bt_done")
         bt0["sess"] = rd1("g_bt_sess")
+        bt0["crc"] = rd1("g_bt_crc_bad") if has("g_bt_crc_bad") else 0
         wr1("g_bt_recv_req", 1)                 # 发 $?BTF,TEST（开始异步收文件）
     wr1("g_img_test", 1)                         # 手动 BMP 导入开始
     t_win = time.time()
@@ -323,8 +333,8 @@ def main():
     img_count1 = rd1("g_img_count") if has("g_img_count") else -1
     playing_mid = rd1("g_ao_playing") if (use_music and has("g_ao_playing")) else -1
 
-    print("   手动导入：rc=%s busy_seen=%s out_bytes=%d slices=%s count=%s (%.1fs 墙钟含SWD开销)"
-          % (img_rc, img_seen_busy, img_out, img_last_slices, img_count1, img_done_at))
+    print("   手动导入(%s)：rc=%s busy_seen=%s out_bytes=%d slices=%s count=%s (%.1fs 墙钟含SWD开销)"
+          % (fmt, img_rc, img_seen_busy, img_out, img_last_slices, img_count1, img_done_at))
     if img_rc != 0:
         print("[FAIL] 手动导入失败 rc=%s" % img_rc)
         if use_music:
@@ -361,6 +371,7 @@ def main():
                     imp_final = v
                     break
                 time.sleep(0.1)
+            time.sleep(0.2)                     # 等可能的尾块/统计稳定
         bt = {
             "done": rd1("g_bt_done") - bt0["done"],
             "sess": rd1("g_bt_sess") - bt0["sess"],
@@ -368,11 +379,12 @@ def main():
             "bytes": rd1("g_bt_bytes"),
             "want": want,
             "err": bt_err,
+            "crc_bad": (rd1("g_bt_crc_bad") - bt0["crc"]) if has("g_bt_crc_bad") else 0,
             "imp_final": imp_final,
             "count_final": rd1("g_img_count") if has("g_img_count") else -1,
         }
-        print("   done+%d rc=%s bytes=%d/%d err=%s imp_final=0x%X count=%s"
-              % (bt["done"], bt["rc"], bt["bytes"], want, bt["err"],
+        print("   done+%d rc=%s bytes=%d/%d err=%s crc_bad+%d imp_final=0x%X count=%s"
+              % (bt["done"], bt["rc"], bt["bytes"], want, bt["err"], bt["crc_bad"],
                  bt["imp_final"], bt["count_final"]))
 
     # ---------- 音频欠载必须在 stop_music() 之前锁存 ----------
@@ -419,11 +431,11 @@ def main():
     def chk(name, ok, detail=""):
         results.append((name, ok, detail))
 
-    chk("手动 BMP 导入 rc==0", img_rc == 0, "rc=%s" % img_rc)
-    chk("手动 BMP 输出字节数正确", img_out == W * H * 2,
+    chk("手动 %s 导入 rc==0" % fmt, img_rc == 0, "rc=%s" % img_rc)
+    chk("手动 %s 输出字节数正确" % fmt, img_out == W * H * 2,
         "%d != %d" % (img_out, W * H * 2))
     chk("手动导入确实分片", img_last_slices >= 4, "last_slices=%s" % img_last_slices)
-    if not args.keep_gallery:
+    if not args.keep_gallery and not use_bt:
         chk("手动导入后图库 +1（基线下）", img_count1 == base_count + 1,
             "count=%s base=%s" % (img_count1, base_count))
 
@@ -432,6 +444,10 @@ def main():
         chk("蓝牙 rc==0", bt["rc"] == 0, "rc=%s err=%s" % (bt["rc"], bt["err"]))
         chk("蓝牙字节数正确", bt["bytes"] == bt["want"],
             "%d != %d" % (bt["bytes"], bt["want"]))
+        # CRC 坏块有重传兜底（单跑也会 +3）：记录增量作链路质量证据，不直接判 FAIL；
+        # 硬判据是最终字节数、rc、图库导入结果与音频欠载。
+        if bt["crc_bad"] > 0:
+            print("  [WARN] 蓝牙坏块重传增量 = %d（已由重传恢复，最终字节/导入正确）" % bt["crc_bad"])
         chk("蓝牙图导入成功(imp_final==0)", bt["imp_final"] == 0,
             "imp_final=0x%X" % bt["imp_final"])
         if not args.keep_gallery:

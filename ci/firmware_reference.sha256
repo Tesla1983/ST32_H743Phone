@@ -2481,5 +2481,9 @@
 # 【2026-12-18 收尾：补齐英文翻译表缺键（WiFi/蓝牙/已连接/已开启/已关闭/等待同步）+ 残留「短信」文案改「聊天」】
 # text +80 B；FLASH 1,710,704 B（81.57%）；SRAM2/DTCM 不变。
 # 验证：tools/check_lang_keys.py PASS*（无缺失）；宿主 ci_check_host.sh 通过；verify_board_image 全量一致。
-f3a954389700bc5318944a962c49db8c7d8ce482336b4c775f5f7bcf79859242  ymgui-h743.bin
-95f98d122ce6931e0011ec89db5dfde12510c4facd2ddcd80311d9bd64d95efd  ymgui-h743.elf
+# [2026-12-18 R4-P0: user_store v2 事务写+CRC/代数+启动恢复+状态区分防覆盖]
+# text 1,709,836 -> +2,196 B; FLASH 1,714,376 B (81.75%); DTCM static 44,288; heap0 37,624; SRAM2 93,904.
+# verified: user_data_check PASS (stage 1/2/3, bad TMP, BAK rollback, corrupt chat, IO err);
+# concurrency matrix docs/CONCURRENCY_MATRIX.md PASS; verify_board_image full match.
+525ac2e5c57260a02e661e95ea037a683ca3179a64c1650d639b01ba7c3282a5  ymgui-h743.bin
+440d02fd57f35c2385cef82f195b10d50cafc6044f29c564d17853004c9ed04c  ymgui-h743.elf
