@@ -240,6 +240,25 @@ static void img_entry_encode(uint8_t *e, uint32_t off, uint32_t len,
  * 查询接口
  * =========================================================================== */
 
+/* 擦除 4 KB 索引扇区并回读确认全 0xFF。
+ * 若启动时发现 Flash 遗留擦除挂起，qspi_port_init() 已先做 0x7A 恢复；
+ * 这里最多重试 3 次，仍失败则明确返回错误，不再把"命令返回成功"当清库成功。 */
+static int img_idx_wipe(void)
+{
+    int q, retry;
+    uint32_t i;
+    for (retry = 0; retry < 3; ++retry)
+    {
+        q = qspi_erase_sector(IMG_IDX_ADDR / IMG_BLK);
+        if (q != QSPI_OK) { continue; }
+        q = qspi_read(s_blk, IMG_IDX_ADDR, 16u);
+        if (q != QSPI_OK) { continue; }
+        for (i = 0u; i < 16u; ++i) { if (s_blk[i] != 0xFFu) { break; } }
+        if (i == 16u) { return QSPI_OK; }
+    }
+    return (q != QSPI_OK) ? q : QSPI_ERR_COMM;
+}
+
 int img_store_count(void)
 {
     uint32_t i, n = 0;
@@ -393,10 +412,15 @@ int img_store_clear(void)
 {
     int q;
     if (g_img_busy != 0u || g_img_test != 0u) { return 1; }
-    q = qspi_erase_sector(IMG_IDX_ADDR / IMG_BLK);
-    g_img_qspi_rc = (uint32_t)q;
+    q = img_idx_wipe();
+    g_img_qspi_rc = (q < 0) ? (uint32_t)(-q) : (uint32_t)q;
     (void)qspi_enter_mmap();
-    if (q == QSPI_OK) { g_img_used = 0u; return 0; }
+    if (q == QSPI_OK)
+    {
+        g_img_used  = 0u;
+        g_img_count = 0u;   /* 索引整扇写 0 后立即归零，避免 UI/脚本读到旧快照 */
+        return 0;
+    }
     return 3;
 }
 
@@ -1967,12 +1991,18 @@ static uint32_t write_chunk(int create)
 
 static void run_clear(void)
 {
-    /* 索引扇区号 = 地址 / 4096 */
-    int q = qspi_erase_sector(IMG_IDX_ADDR / IMG_BLK);
+    int q = img_idx_wipe();
 
-    g_img_qspi_rc = (uint32_t)q;
+    g_img_qspi_rc = (q < 0) ? (uint32_t)(-q) : (uint32_t)q;
     g_img_rc      = (q == QSPI_OK) ? 0u : RC_QSPI;
-    if (q == QSPI_OK) { g_img_used = 0u; }
+    /* 整扇写 0 后恢复映射：分段写内部退出映射且不自动重进，
+     * 否则后续 XIP 读索引/相册会落在未映射态。 */
+    (void)qspi_enter_mmap();
+    if (q == QSPI_OK)
+    {
+        g_img_used  = 0u;
+        g_img_count = 0u;
+    }
 }
 
 /* ===========================================================================

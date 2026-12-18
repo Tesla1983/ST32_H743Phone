@@ -145,6 +145,8 @@ volatile uint32_t g_qspi_sus_defer_cnt  = 0; /* 因写路径忙而延迟消费�
 volatile uint32_t g_qspi_sus_inject     = 0; /* 诊断注入位：bit8=enter_mmap失败 bit9=Resume失败 bit10=状态读失败 bit11=exit_mmap失败 bit12=BUSY不清 */
 volatile uint32_t g_qspi_fault_latch    = 0; /* 1=芯片状态未知，拒绝 mmap 并请求受控复位 */
 volatile uint32_t g_qspi_fault_at_ms    = 0; /* 故障锁存时刻（HAL_GetTick） */
+volatile uint32_t g_qspi_boot_sus_cnt   = 0; /* 启动时发现 Flash 遗留 SUS=1 的次数 */
+volatile uint32_t g_qspi_boot_sus_rc    = 0; /* 0=未发现/恢复成功；>0=恢复失败 */
 volatile uint32_t g_qspi_ab_windows = 0;     /* 分时 Resume 窗口数 */
 volatile uint32_t g_qspi_ab_total_ms = 0;    /* 从首次 Resume 到擦除完成的总耗时 */
 volatile uint32_t g_qspi_ab_max_win_us = 0;  /* 单窗口最大阻塞 */
@@ -1290,6 +1292,32 @@ int qspi_enter_mmap(void)
     return QSPI_OK;
 }
 
+/* 启动恢复：MCU 在擦除挂起(__75h)期间复位后，NOR Flash 仍保持 SUS=1，
+ * 新固件若不做 0x7A Resume，后续扇区擦除命令会被芯片忽略（返回成功但内容不变）。
+ * 这里在确保 QE 后先检查 SR2.SUS，显式恢复并等待擦除收尾。 */
+static int qspi_recover_orphan_suspend(void)
+{
+    uint8_t sr1 = 0xFFu, sr2 = 0xFFu;
+    uint32_t guard;
+    int rc = qspi_read_status(&sr1, &sr2);
+    if (rc != QSPI_OK) { return rc; }
+    if ((sr2 & 0x80u) == 0u) { return QSPI_OK; }
+
+    g_qspi_boot_sus_cnt++;
+    rc = qspi_send_cmd(CMD_ERASE_RESUME, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
+    if (rc != QSPI_OK) { g_qspi_boot_sus_rc = 40u; return rc; }
+    guard = WAIT_BUSY_LOOPS;
+    do
+    {
+        rc = qspi_read_status(&sr1, &sr2);
+        if (rc != QSPI_OK) { g_qspi_boot_sus_rc = 41u; return rc; }
+        if (((sr2 & 0x80u) == 0u) && ((sr1 & 0x01u) == 0u)) { break; }
+        if (--guard == 0u) { g_qspi_boot_sus_rc = 42u; return QSPI_ERR_COMM; }
+    } while (1u);
+    g_qspi_boot_sus_rc = 0u;
+    return QSPI_OK;
+}
+
 /* ===================== 初始化 ===================== */
 
 int qspi_port_init(void)
@@ -1318,6 +1346,12 @@ int qspi_port_init(void)
         return QSPI_ERR_COMM;
     }
     if (qspi_qe_enable() != QSPI_OK)
+    {
+        g_qspi_rc = QSPI_ERR_COMM;
+        return QSPI_ERR_COMM;
+    }
+
+    if (qspi_recover_orphan_suspend() != QSPI_OK)
     {
         g_qspi_rc = QSPI_ERR_COMM;
         return QSPI_ERR_COMM;

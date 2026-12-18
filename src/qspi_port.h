@@ -133,6 +133,8 @@ extern volatile uint32_t g_qspi_sus_defer_cnt;   /* 固件/QSPI 层因写忙拒�
 extern volatile uint32_t g_qspi_sus_inject;      /* 诊断注入位（见 qspi_port.c） */
 extern volatile uint32_t g_qspi_fault_latch;     /* 1=状态未知，禁止 mmap，主循环受控复位 */
 extern volatile uint32_t g_qspi_fault_at_ms;     /* 故障锁存时刻 */
+extern volatile uint32_t g_qspi_boot_sus_cnt;    /* 启动发现 Flash 遗留擦除挂起次数 */
+extern volatile uint32_t g_qspi_boot_sus_rc;     /* 启动恢复结果（0=OK） */
 
 /* A/B 分时 Resume 实测：mode bit16=启用，bit[15:8]=窗口 W(ms)。 */
 extern volatile uint32_t g_qspi_ab_windows;

@@ -225,3 +225,19 @@ Resume 剩余擦除耗时实测 3/40/45 ms，仍说明挂起不缩短物理擦�
 
 实测：初始化剩余 30,248 B；QSPI 探测后最低剩余 **27,920 B**，
 `g_stack_wm_overflow=0`。未发现栈溢出。
+
+### 9.4 受控复位后的遗留 SUS 恢复与测试隔离
+
+受控复位只复位 MCU，不会清除 W25Q128 的擦除挂起状态。硬故障注入后
+Flash 保持 `SR2.SUS=1`，下次启动普通擦除命令会被芯片忽略并返回"成功"，
+这正是图库测试状态污染的根因。
+
+- `qspi_port_init()` 在确保 QE 后调用 `qspi_recover_orphan_suspend()`：
+  读到 SUS=1 时发 `0x7A`，等待 BUSY/SUS 收敛；结果记入
+  `g_qspi_boot_sus_cnt / g_qspi_boot_sus_rc`。
+- `img_store_clear()` / 测试模式 3 的清库改为：擦索引扇区后回读首 16 B
+  确认全 0xFF，最多重试 3 次；不成功则明确返回错误，不再伪造成功。
+- 清库后恢复 XIP 映射并立即将 `g_img_used / g_img_count` 归零。
+- 板上验证：复位后 `g_qspi_boot_sus_cnt=1`、`boot_sus_rc=0`；
+  `img_slice_check` PASS（26 切片、52 ms、像素失配 0、去重 rc=17）；
+  `jpeg_check` PASS（240×180/284×230 误差 3.51/3.61，640×480 rc=7）。
