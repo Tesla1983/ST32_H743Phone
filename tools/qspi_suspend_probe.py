@@ -40,6 +40,8 @@ KEYS = [
     "g_qspi_sus_addr", "g_qspi_erase_cnt", "g_qspi_wr_ms_erase_max", "g_tick_ms_max",
     "g_qspi_sus_resume_seen", "g_qspi_sus_final_sus", "g_qspi_sus_pattern_ok",
     "g_qspi_sus_final_busy", "g_qspi_sus_defer_cnt",
+    "g_qspi_fault_latch", "g_qspi_ab_windows", "g_qspi_ab_total_ms",
+    "g_qspi_ab_max_win_us", "g_qspi_ab_xip_bad",
     "g_fault", "g_loop_count", "g_qspi_mm_ok",
 ]
 
@@ -62,7 +64,61 @@ def show(tag, s):
              s["g_qspi_mm_ok"]))
 
 
-def one(idx, base, inject_fault=False):
+def one_hard(idx, base):
+    """注入 Resume 失败 + 状态读取失败，验证失败关闭与受控复位请求。"""
+    print("\n--- 第 %d 次硬故障注入 ---" % idx)
+    bench.wr("g_qspi_fault_latch", [0])
+    bench.wr("g_qspi_sus_probe", [0x600])  # bit9=Resume失败 bit10=状态读失败
+    t0 = time.time()
+    while time.time() - t0 < 4.0:
+        if bench.rd("g_qspi_fault_latch")[0] != 0:
+            break
+        time.sleep(0.05)
+    else:
+        print("[FAIL] 未观察到 QSPI 故障锁存")
+        return False
+    rc = bench.rd("g_qspi_sus_rc")[0]
+    fsus = bench.rd("g_qspi_sus_final_sus")[0]
+    fbusy = bench.rd("g_qspi_sus_final_busy")[0]
+    mode_now = bench.rd("g_qspi_sus_mode")[0]
+    print("[结果] rc=%d latch=1 final_sus=%d final_busy=%d mode=0x%x"
+          % (rc, fsus, fbusy, mode_now))
+    if rc == 0:
+        print("[FAIL] 硬故障被误报成功")
+        return False
+    if fsus != 0xFF or fbusy != 0xFF:
+        print("[FAIL] 最终状态未标记为未知")
+        return False
+    print("[PASS] 状态未知时未恢复 mmap，故障锁存并等待受控复位")
+    return True
+
+
+def one_mask(idx, base, mask, expect_rc, expect_latch):
+    """通用注入：mode bit8..12 分别模拟 mmap/Resume/状态/退出/BUSY 故障。"""
+    print("\n--- 第 %d 次注入 mode=0x%x ---" % (idx, mask))
+    bench.wr("g_qspi_fault_latch", [0])
+    bench.wr("g_qspi_sus_probe", [mask])
+    t0 = time.time()
+    while time.time() - t0 < 4.0:
+        if bench.rd("g_qspi_sus_cnt")[0] > base["g_qspi_sus_cnt"]:
+            break
+        time.sleep(0.05)
+    time.sleep(0.2)
+    rc = bench.rd("g_qspi_sus_rc")[0]
+    latch = bench.rd("g_qspi_fault_latch")[0]
+    fsus = bench.rd("g_qspi_sus_final_sus")[0]
+    fbusy = bench.rd("g_qspi_sus_final_busy")[0]
+    print("[结果] rc=%d latch=%d final_sus=%d final_busy=%d" % (rc, latch, fsus, fbusy))
+    ok = (rc == expect_rc and latch == expect_latch)
+    if ok and latch == 0:
+        ok = (fsus == 0 and fbusy == 0)
+    if ok and latch != 0:
+        ok = (fsus == 0xFF and fbusy == 0xFF)
+    print("[%s] 注入结果符合预期" % ("PASS" if ok else "FAIL"))
+    return ok
+
+
+def one(idx, base, inject_fault=False, mode=None):
     print("\n--- 第 %d 次探测 ---" % idx)
     # 防护：探测复用 qspi_port.c 的 s_sector 4KB 缓冲（扫空闲扇区时整扇读进去）。
     # 若图库导入正处于"扇区已擦除、待下一拍页编程"态（s_split_busy=1），或导入
@@ -77,7 +133,7 @@ def one(idx, base, inject_fault=False):
               "探测复用 s_sector 会覆盖待写数据，已拒绝触发")
         return False
     # mode bit8 = 挂起后模拟 enter_mmap 失败；只用于验证异常清理路径。
-    bench.wr("g_qspi_sus_probe", [0x101 if inject_fault else 1])
+    bench.wr("g_qspi_sus_probe", [mode if mode is not None else (0x101 if inject_fault else 1)])
     t0 = time.time()
     s = None
     while time.time() - t0 < 15.0:
@@ -152,6 +208,10 @@ def one(idx, base, inject_fault=False):
         for f in fails:
             print("  [FAIL] " + f)
         return False
+    if mode is not None and (mode & 0x80000000):
+        print("A/B 分时：windows=%d total=%dms max_window=%dus xip_bad=%d"
+              % (s["g_qspi_ab_windows"], s["g_qspi_ab_total_ms"],
+                 s["g_qspi_ab_max_win_us"], s["g_qspi_ab_xip_bad"]))
     print("  [PASS] 擦除挂起期间 XIP 读正常，Resume 能完成擦除")
     return True
 
@@ -159,13 +219,37 @@ def one(idx, base, inject_fault=False):
 def main():
     repeat = 1
     inject_fault = "--inject-fault" in sys.argv
+    inject_hard = "--inject-hard" in sys.argv
+    inject_exit = "--inject-exit" in sys.argv
+    inject_timeout = "--inject-timeout" in sys.argv
+    ab_mode = None
+    if "--ab" in sys.argv:
+        w_ms = int(sys.argv[sys.argv.index("--ab") + 1])
+        ab_mode = 0x80000000 | ((w_ms & 0xFF) << 16) | 1
     if "--repeat" in sys.argv:
         repeat = int(sys.argv[sys.argv.index("--repeat") + 1])
     base = snap()
     show("基线", base)
     ok = True
     for i in range(1, repeat + 1):
-        if not one(i, base, inject_fault):
+        if inject_hard:
+            if not one_hard(i, base):
+                ok = False
+            time.sleep(16.0)             # 等受控复位完成
+            base = snap()
+            continue
+        if inject_exit:
+            if not one_mask(i, base, 0x800, 18, 0):
+                ok = False
+            base = snap()
+            continue
+        if inject_timeout:
+            if not one_mask(i, base, 0x1000, 39, 1):
+                ok = False
+            time.sleep(16.0)
+            base = snap()
+            continue
+        if not one(i, base, inject_fault, ab_mode):
             ok = False
         base = snap()
     print("\n==== %s（%d 次）====" % ("PASS" if ok else "FAIL", repeat))

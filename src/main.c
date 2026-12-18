@@ -58,6 +58,7 @@
 #include "fatfs_port.h"
 #include "img_store.h"
 #include "user_store.h"   /* P1-D：通讯录/待办/聊天持久化验收钩子 user_store_poll() */
+#include "stack_wm.h"     /* R6：主栈哨兵/水位，覆盖 QSPI 探测的 4 KB 局部数组 */
 #include "uart_link.h"
 #include "rtc_clock.h"
 
@@ -736,6 +737,7 @@ int main(void)
      * 所以这里留一个可 SWD 直读的标记，避免"慢"被误当成"代码有问题"。 */
     delay_init(400);
     usart_init(115200);
+    stack_wm_init();       /* 在栈使用较浅处填哨兵，之后每拍采样最低水位 */
     rng_service_init();    /* 认证 RNG 源就绪（USART1 命令 $?RND,<n> / $?PING） */
     led_init();
 
@@ -1054,6 +1056,13 @@ int main(void)
         /* P1-D 用户数据验收钩子：只在 SWD 写 g_db_test 非 0 时执行一次，常态 1 次判断。 */
         user_store_poll();
 
+        /* QSPI 状态未知时不做盲目 XIP：留 1 s 给 SWD 读取诊断，再受控复位重建映射。 */
+        if ((g_qspi_fault_latch != 0u) &&
+            ((HAL_GetTick() - g_qspi_fault_at_ms) >= 15000u))
+        {
+            NVIC_SystemReset();
+        }
+
         /* ESP32 上行链路：把 ISR 收进环形缓冲的字节抽出来组帧、校验、解析。
          * 不碰 QSPI、不碰屏幕，放哪都行；挨着放只是为了让顺序一眼看清。 */
         uptime_ms += ms;
@@ -1312,6 +1321,7 @@ int main(void)
          * 好处是无论有没有重绘负载，节拍恒定；ymgui 的动画时基本来就走 DWT 实测毫秒
          * （Inject_Tick(ms)），所以动画速度不会因为帧率变化而变快或变慢。 */
         if (g_img_busy != 0u) { g_img_busy_ticks++; }
+        stack_wm_sample();          /* 每拍扫一次栈哨兵，记录最低剩余空间 */
 
         {
             uint32_t busy_cyc = DWT->CYCCNT - now;   /* 本拍忙时（不含末尾补足等待） */

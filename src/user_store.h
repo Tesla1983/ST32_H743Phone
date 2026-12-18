@@ -50,6 +50,7 @@ extern volatile uint32_t g_db_recover;  /* 启动恢复（提升 TMP / 回滚 BA
 extern volatile uint32_t g_db_inj_stage;/* 事务阶段注入：1=TMP 写完 / 2=已转 BAK / 3=已替换未删 BAK */
 extern volatile uint32_t g_db_inj_hit;  /* 本次注入命中阶段（非 0 时调用方不自动重载，测试随后复位） */
 extern volatile uint32_t g_db_inj_io;   /* 1=强制读返回 I/O 错误（防覆盖测试） */
+extern volatile uint32_t g_db_inj_io_mask; /* bit0=正式 bit1=TMP bit2=BAK 独立 I/O 注入 */
 
 /* ---- 通讯录 ----
  * Count/Get 只读缓存（首次调用惰性从卡加载；缺失则给默认 4 条）。
@@ -115,6 +116,8 @@ extern volatile uint32_t g_db_svc_stage_max_us[12]; /* 各阶段最大耗时（u
  *  17 = R6 Storage Service：提交联系人/待办/聊天三个异步写，等 g_db_svc_done +3 后用模式 5 复核
  *  18 = 清理模式 17 写入的服务联系人/待办/聊天
  *  19 = 读取服务会话：res[0]=字节，res[1]=含“服务消息”
+ *  20 = 只注入 BAK IOERR，res[0]=状态(3=IOERR)，res[1..3]=正式/TMP/BAK 是否存在
+ *  21 = 撤销注入并重载，验证 TMP 提升与恢复计数
  * 这些钩子只在 g_db_test 非 0 时执行，常态零行为。 */
 extern volatile uint32_t g_db_test;
 extern volatile uint32_t g_db_test_res[8];

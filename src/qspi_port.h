@@ -130,6 +130,15 @@ extern volatile uint32_t g_qspi_sus_final_sus;   /* 清理后 SUS 位，必须�
 extern volatile uint32_t g_qspi_sus_final_busy;  /* 清理后 BUSY 位，必须为 0 */
 extern volatile uint32_t g_qspi_sus_pattern_ok;  /* 擦前已知图案写入/读回成功 = 1 */
 extern volatile uint32_t g_qspi_sus_defer_cnt;   /* 固件/QSPI 层因写忙拒绝次数 */
+extern volatile uint32_t g_qspi_sus_inject;      /* 诊断注入位（见 qspi_port.c） */
+extern volatile uint32_t g_qspi_fault_latch;     /* 1=状态未知，禁止 mmap，主循环受控复位 */
+extern volatile uint32_t g_qspi_fault_at_ms;     /* 故障锁存时刻 */
+
+/* A/B 分时 Resume 实测：mode bit16=启用，bit[15:8]=窗口 W(ms)。 */
+extern volatile uint32_t g_qspi_ab_windows;
+extern volatile uint32_t g_qspi_ab_total_ms;
+extern volatile uint32_t g_qspi_ab_max_win_us;
+extern volatile uint32_t g_qspi_ab_xip_bad;
 
 extern volatile uint32_t g_qspi_rc;          /* qspi_port_init 返回值 */
 extern volatile uint32_t g_qspi_jedec;       /* 0x9F 三字节，期望 0x00EF4018 */

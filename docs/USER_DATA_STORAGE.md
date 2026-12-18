@@ -26,8 +26,8 @@ CHAT_<号码>.TXT    YMCHAT,2,<gen>,<CRC32 8hex>,<len>\n    + 每行 "me\t消息
 - 旧 v1（`<NAME>,1\n` + 正文，无 CRC/代数）仍可读，下次保存升级 v2；v1 的代数按 0 参与恢复选择。
 - 写前把姓名/号码/任务/消息里的 `\t`、`\r`、`\n` 替换为空格，防行结构被注入。
 - 聊天仅保留最新约 1.5 KB 的整行（超出丢最旧行），避免 Append 无界增长。
-- 缓存与 2×2 KB 缓冲放 SRAM2 `.bss_sram2`（不挤 DTCM heap0；当前 heap0 37,376 B，
-  距 36,864 B 门槛仅 **512 B**）。
+- 缓存与 2×2 KB 缓冲放 SRAM2 `.bss_sram2`（不挤 DTCM heap0；当前 heap0 37,320 B，
+  距 36,864 B 门槛仅 **456 B**）。
 - 分层：UI 只调 `phone_shell_board.h` 的 `BoardContacts_* / BoardTasks_* / BoardChat_*`；
   宿主构建由 `host_check/host_board_stub.c` 提供同默认值内存桩。
 
@@ -70,7 +70,10 @@ CHAT_<号码>.TXT    YMCHAT,2,<gen>,<CRC32 8hex>,<len>\n    + 每行 "me\t消息
   保存前会先尝试重载恢复；恢复成功才放行。**不会用默认数据覆盖原文件**。
 - 聊天：`BoardChat_Load` 出错返回负值（UI 显示"读取会话失败 · 卡不可用"）；
   `BoardChat_Append` 读旧历史返回 `CORRUPT`/`IOERR` 时直接返回 **-5**，绝不拿新消息重建截断历史。
-- `g_db_inj_io=1` 可强制读路径返回 `IOERR` 供测试。
+- `g_db_inj_io=1` 可强制所有读路径返回 `IOERR`；`g_db_inj_io_mask` 可按
+  `bit0=正式 / bit1=TMP / bit2=BAK` 独立注入混合故障。
+- 恢复时任何探测为 `IOERR` 的候选文件都原样保留，不删除、不改名、不提升；
+  `best==1` 且 BAK 状态未知时直接返回 `IOERR`，封锁写入。
 
 ## 4. 验收
 
@@ -92,12 +95,16 @@ CHAT_<号码>.TXT    YMCHAT,2,<gen>,<CRC32 8hex>,<len>\n    + 每行 "me\t消息
 | ⑨ | 写坏聊天文件 + Load/Append/再 Load | 均返回 -5，坏文件未被新内容重建覆盖 |
 | ⑩ | `g_db_inj_io=1` 读错 + 重载 + 尝试保存/追加 | 显示默认 4/3 且封锁=1；保存/追加均 -5；撤销注入后恢复基线 4/3，无非法数据 |
 
+- ⑪ `tools/bak_ioerr_check.py`：制造“正式有效 + TMP 有效 + BAK IOERR”现场，
+  要求恢复返回 IOERR 且三个候选文件均不被删除/改名；撤销注入后 TMP 正常提升。
+  板上 PASS。
+
 > ⚠ 测试方法边界：没有可控电源开关时，stage=1/2/3 是**事务状态级的崩溃点注入**
 > （写代码路径在检查点直接退出，留下与断电相同的卡上文件组合），再配合 `probe-rs reset`
 > 冷重启验证恢复逻辑；不是物理切断整板电源。若要测物理断电需额外硬件（USB 开关/继电器）。
 
-- 当前固件：bin `17eefb7a…` / elf `1cedff9d…`，FLASH **1,722,696 B（82.14%）**；
-  DTCM 静态 44,536 B、heap0 37,376 B；SRAM2 103,800 B（79.19%）。
+- 当前固件：bin `4bd1d08e…` / elf `ecdfdb1a…`，FLASH **1,724,024 B（82.21%）**；
+  DTCM 静态 44,592 B、heap0 37,320 B；SRAM2 103,800 B（79.19%）。
 
 ## 5. 已知边界 / 后续
 
@@ -105,6 +112,6 @@ CHAT_<号码>.TXT    YMCHAT,2,<gen>,<CRC32 8hex>,<len>\n    + 每行 "me\t消息
   `user_store_poll()` 每拍推进一个阶段；同步 API 保留给测试/钩子使用。
   实测 UI 回调最大 2.77 ms、服务单阶段最大 12.13 ms，详见 `docs/STORAGE_SERVICE.md`。
 - 无任务删除/聊天清空 UI；最多 8 联系人 / 5 待办；聊天保留尾部约 1.5 KB。
-- heap0 余量仅 512 B：后续新静态缓冲须放 SRAM2/SRAM3 或 `GY_malloc1`（heap1），
+- heap0 余量仅 456 B：后续新静态缓冲须放 SRAM2/SRAM3 或 `GY_malloc1`（heap1），
   预算闸门（`docs/SIZE_BUDGET.md`）会直接拦住超线。
 - 所有恢复/封锁行为依赖上电后首次惰性加载或保存前重试；若卡持续 I/O 异常，UI 会提示保存失败 rc=-5。

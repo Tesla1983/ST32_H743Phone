@@ -44,7 +44,8 @@ volatile uint32_t g_db_gen     = 0;    /* 最近一次成功写/读的代数 */
 volatile uint32_t g_db_recover = 0;    /* 启动恢复提升/回滚次数 */
 volatile uint32_t g_db_inj_stage = 0;  /* 事务阶段注入：1/2/3 */
 volatile uint32_t g_db_inj_hit   = 0;  /* 命中阶段（非 0 时调用方不做自动重载） */
-volatile uint32_t g_db_inj_io    = 0;  /* 1=强制读路径返回 I/O 错误（测防覆盖） */
+volatile uint32_t g_db_inj_io    = 0;  /* 1=强制所有读路径返回 I/O 错误（兼容旧用例） */
+volatile uint32_t g_db_inj_io_mask = 0; /* 按文件注入：bit0=正式 bit1=TMP bit2=BAK */
 
 /* R6 存储耗时诊断（us，DWT@400MHz）：UI 回调总耗时 + 事务各阶段。
  * 阶段：0 mount/mkdir，1 TMP 写+sync+close，2 TMP 回读校验，
@@ -312,6 +313,18 @@ static int us_read_hdr(FIL* f, const char* name, char* hdr, uint32_t* hlen,
 
 /* ---- 只检查文件是否完整（流式读，不占 s_buf）----
  * 返回 US_ST_*；ok 时 *out_gen 填代数。 */
+/* 按候选文件注入 I/O 错误：未知状态的文件必须被恢复逻辑原样保留。 */
+static int us_inj_io_path(const char* path)
+{
+    uint32_t n, bit;
+    if (g_db_inj_io != 0u) { return 1; }
+    n = us_slen(path);
+    if ((n >= 4u) && (strcmp(path + n - 4u, ".BAK") == 0)) { bit = 4u; }
+    else if ((n >= 4u) && (strcmp(path + n - 4u, ".TMP") == 0)) { bit = 2u; }
+    else { bit = 1u; }
+    return (g_db_inj_io_mask & bit) != 0u ? 1 : 0;
+}
+
 static int us_probe(const char* path, const char* name, uint32_t* out_gen)
 {
     FIL f;
@@ -327,7 +340,7 @@ static int us_probe(const char* path, const char* name, uint32_t* out_gen)
     UINT br = 0;
     int rc;
 
-    if (g_db_inj_io != 0u) { return US_ST_IOERR; }
+    if (us_inj_io_path(path) != 0) { return US_ST_IOERR; }
     if (fatfs_ensure_mounted() != 0) { return US_ST_IOERR; }
     fr = f_open(&f, path, FA_READ);
     if ((fr == FR_NO_FILE) || (fr == FR_NO_PATH)) { return US_ST_NF; }
@@ -433,8 +446,10 @@ static int us_recover(const char* path, const char* name)
 
     if (best == 1)
     {
-        /* 提升已验证的 TMP（更新的一笔事务） */
-        if (st[0] == US_ST_IOERR) { return US_ST_IOERR; }
+        /* 提升已验证的 TMP（更新的一笔事务）。
+         * 未知状态的正式/BAK 一律不删：读失败不等于数据无效，
+         * 必须保留现场并封锁，等外部诊断或人工恢复。 */
+        if ((st[0] == US_ST_IOERR) || (st[2] == US_ST_IOERR)) { return US_ST_IOERR; }
         if (st[0] == US_ST_OK)
         {
             if ((st[2] != US_ST_NF) && (us_unlink_if_exists(c[2]) != 0)) { return US_ST_IOERR; }
@@ -450,8 +465,9 @@ static int us_recover(const char* path, const char* name)
             if (moved_bak != 0) { (void)f_rename(c[2], c[0]); }
             return US_ST_IOERR;
         }
+        /* moved_bak=1 表示旧正式已安全转存到 BAK，新正式已回读校验通过；
+         * 此时才允许删除 BAK。其余情况保留候选文件，不做不可逆销毁。 */
         if (moved_bak != 0) { (void)us_unlink_if_exists(c[2]); }
-        else { (void)us_unlink_if_exists(c[2]); }
         g_db_recover++;
         return US_ST_OK;
     }
@@ -1756,6 +1772,7 @@ void user_store_poll(void)
     case 14u:
         /* 模拟读 I/O 错误：显示默认但封锁保存；保存尝试返回 -5 且不覆盖 */
         g_db_inj_io = 1u;
+        g_db_inj_io_mask = 0u;
         s_nc = -1;
         s_nt = -1;
         contacts_load();
@@ -1770,6 +1787,7 @@ void user_store_poll(void)
     case 15u:
         /* 撤掉读错误注入：重新加载恢复，条数应等于基线且未写入非法数据 */
         g_db_inj_io = 0u;
+        g_db_inj_io_mask = 0u;
         s_nc = -1;
         s_nt = -1;
         contacts_load();
@@ -1829,6 +1847,31 @@ void user_store_poll(void)
         /* R6 复核：读取 Storage Service 会话，res[0]=字节，res[1]=是否含“服务消息”。 */
         g_db_test_res[0] = (uint32_t)BoardChat_Load("13900056789", s_buf2, 512);
         g_db_test_res[1] = (strstr(s_buf2, "服务消息") != NULL) ? 1u : 0u;
+        break;
+    case 20u:
+        /* R6 混合故障：只让 BAK 探测返回 IOERR，验证正式/TMP 均不删除。 */
+        {
+            FILINFO fi;
+            char tmp[64], bak[64];
+            (void)us_derived(US_TASKS_PATH, ".TMP", tmp, sizeof(tmp));
+            (void)us_derived(US_TASKS_PATH, ".BAK", bak, sizeof(bak));
+            g_db_inj_io_mask = 4u;
+            s_nt = -1;
+            tasks_load();
+            g_db_test_res[0] = g_db_status;
+            g_db_test_res[1] = (f_stat(US_TASKS_PATH, &fi) == FR_OK) ? 1u : 0u;
+            g_db_test_res[2] = (f_stat(tmp, &fi) == FR_OK) ? 1u : 0u;
+            g_db_test_res[3] = (f_stat(bak, &fi) == FR_OK) ? 1u : 0u;
+        }
+        break;
+    case 21u:
+        /* 撤销 BAK 注入，验证 TMP 能正常提升且恢复计数增加。 */
+        g_db_inj_io_mask = 0u;
+        s_nt = -1;
+        tasks_load();
+        g_db_test_res[0] = g_db_status;
+        g_db_test_res[1] = (uint32_t)s_nt;
+        g_db_test_res[2] = g_db_recover;
         break;
     default:
         g_db_test_res[0] = 0xFFFFFFFFu;

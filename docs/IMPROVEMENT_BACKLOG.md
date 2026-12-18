@@ -107,3 +107,14 @@
 | R6-P1-2 | **真实物理断电恢复** | 仍需 USB 开关/继电器切断整板电源；现有 stage 注入 + 复位不能替代物理掉电 | ⏸ 待硬件 |
 | R6-P1-3 | **Storage Service 分阶段写** | 先量得 UI 写操作最大 43.97 ms（TMP 写 15.3 / 改名 16.1 / 删 BAK 11.4 ms）；新增主循环 12 阶段有限状态机、4 槽异步提交、SRAM2 缓冲与同步 API 兼容；UI 改调 Async，内存立即生效、事务后台落盘。`tools/storage_service_check.py` 两轮 PASS：回调 2.77 ms、单阶段 10.2~12.1 ms、零失败、冷复位数据保持；原 `user_data_check.py` 全量 PASS。详见 `docs/STORAGE_SERVICE.md` | ✅ 已实施（2026-12-18） |
 | R6-P1-4 | **蓝牙 CRC 坏块定位** | 需记录坏块序号、期望/实际 CRC、重试次数与 SPI CS/READY 时序；现有重传保证完整但未零坏块 | ⏸ 待立项 |
+
+## 第七轮可靠性收口（2026-12-18）
+
+| # | 项 | 动作 / 验收 | 状态 |
+|---|---|---|---|
+| R7-P0-1 | **BAK IOERR 误删除** | `us_recover()` 在 `best==1` 时只要正式或 BAK 为 IOERR 即返回 IOERR；未知状态候选一律不删除；只有旧正式已安全转 BAK 且新正式校验通过才删 BAK。新增 `g_db_inj_io_mask` 按正式/TMP/BAK 独立注入；`tools/bak_ioerr_check.py` 板上 PASS | ✅ 已实施 |
+| R7-P0-2 | **QSPI 失败关闭** | `qspi_sus_finish()` 有限重试、只有 SR 明确 BUSY=0/SUS=0 才恢复 mmap；状态未知写 rc=39、锁存故障并受控复位。挂起后 mmap 失败、退出 mmap 失败、Resume+状态读失败、BUSY 不清四类注入 PASS | ✅ 已实施 |
+| R7-P1-1 | **完整并发回归** | 最终固件 `loop_concurrency_check.py --jpg` 带 BT PASS（音频三类欠载 0、图库 +2、触摸生效、crc_bad+4 由重传兜住）；`rec_bt_concurrency.py` PASS（录音无写错/采集无丢失、BT 字节与图库+import 均正确，crc_bad+4）；修正两个脚本按实际输出尺寸/增量断言 | ✅ 已实施 |
+| R7-P1-2 | **主栈水位** | 新增 `src/stack_wm.c/.h`、DTCM 栈哨兵与每拍采样；QSPI 探测额外采样。实测最低剩余 27,920 B、溢出 0 | ✅ 已实施 |
+| R7-P2-1 | **分时 Resume A/B** | 新增 `--ab W` 诊断钩子（mode bit31 + W 高位），W=0/2/8/12 实测窗口与总耗时；不改主写路径，产品取舍仍待用户确认 | ✅ 已实测 |
+| R7-P2-2 | **真实物理断电** | 用户明确不做；现有 stage 注入 + 冷复位不能替代物理断电 | ⏸ 用户决定不做 |

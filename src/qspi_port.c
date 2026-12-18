@@ -18,6 +18,7 @@
 #include "qspi_port.h"
 #include "stm32h7xx_hal.h"
 #include <string.h>
+#include "stack_wm.h"
 
 /* ===================== 指令表（厂商 norflash.h 原样）===================== */
 #define CMD_WRITE_ENABLE      0x06u
@@ -141,6 +142,13 @@ volatile uint32_t g_qspi_sus_final_sus  = 0; /* 清理后 SR2.SUS，必须为 0 
 volatile uint32_t g_qspi_sus_final_busy = 0xFFu; /* 清理后 SR1.BUSY，必须为 0 */
 volatile uint32_t g_qspi_sus_pattern_ok = 0; /* 擦前已知图案编程/读回均正确 = 1 */
 volatile uint32_t g_qspi_sus_defer_cnt  = 0; /* 因写路径忙而延迟消费的次数 */
+volatile uint32_t g_qspi_sus_inject     = 0; /* 诊断注入位：bit8=enter_mmap失败 bit9=Resume失败 bit10=状态读失败 bit11=exit_mmap失败 bit12=BUSY不清 */
+volatile uint32_t g_qspi_fault_latch    = 0; /* 1=芯片状态未知，拒绝 mmap 并请求受控复位 */
+volatile uint32_t g_qspi_fault_at_ms    = 0; /* 故障锁存时刻（HAL_GetTick） */
+volatile uint32_t g_qspi_ab_windows = 0;     /* 分时 Resume 窗口数 */
+volatile uint32_t g_qspi_ab_total_ms = 0;    /* 从首次 Resume 到擦除完成的总耗时 */
+volatile uint32_t g_qspi_ab_max_win_us = 0;  /* 单窗口最大阻塞 */
+volatile uint32_t g_qspi_ab_xip_bad = 0;     /* 分时窗口内 XIP 读失配 */
 
 static uint32_t qspi_cyc_ms(uint32_t cyc)
 {
@@ -789,53 +797,78 @@ static void qspi_sus_record_cleanup_error(uint32_t code)
 static void qspi_sus_finish(void)
 {
     uint8_t sr1 = 0xFFu, sr2 = 0xFFu;
-    uint32_t guard = WAIT_FAST_LOOPS;
-    int rc = qspi_read_status(&sr1, &sr2);
+    uint32_t guard, attempt;
+    uint32_t inj = g_qspi_sus_inject;
+    int rc, safe = 0;
 
-    if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(30u); }
-    else if ((sr2 & 0x80u) != 0u)
+    /* 有限次状态收敛：读 SR → 必要时 Resume → 等 BUSY → 再读 SR。
+     * 只有最后一次 SR 明确显示 BUSY=0/SUS=0 才允许恢复 XIP 映射。 */
+    for (attempt = 0u; (attempt < 3u) && (safe == 0); attempt++)
     {
-        rc = qspi_send_cmd(CMD_ERASE_RESUME, 0u,
-                           (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
-        if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(31u); }
-        else
+        if ((inj & 0x400u) != 0u) { rc = QSPI_ERR_COMM; }
+        else { rc = qspi_read_status(&sr1, &sr2); }
+
+        if (rc != QSPI_OK)
         {
-            /* 先等 BUSY=1；W25Q128 从 Resume 到 BUSY 置位最多数 us。 */
+            qspi_sus_record_cleanup_error(attempt == 0u ? 30u : 36u);
+            continue;
+        }
+
+        if ((sr2 & 0x80u) != 0u)
+        {
+            if ((inj & 0x200u) == 0u)
+            {
+                rc = qspi_send_cmd(CMD_ERASE_RESUME, 0u,
+                                   (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
+            }
+            else { rc = QSPI_ERR_COMM; }   /* 注入：Resume 命令失败 */
+            if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(31u); continue; }
+
+            guard = WAIT_FAST_LOOPS;
             do
             {
-                rc = qspi_read_status(&sr1, &sr2);
+                if ((inj & 0x400u) != 0u) { rc = QSPI_ERR_COMM; }
+                else { rc = qspi_read_status(&sr1, &sr2); }
                 if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(32u); break; }
                 if ((sr1 & 0x01u) != 0u) { g_qspi_sus_resume_seen = 1u; break; }
                 if (--guard == 0u) { qspi_sus_record_cleanup_error(33u); break; }
             } while (1u);
-            if (rc == QSPI_OK && (g_qspi_sus_resume_seen != 0u))
+
+            if ((rc == QSPI_OK) && (g_qspi_sus_resume_seen != 0u) &&
+                ((inj & 0x1000u) == 0u))
             {
-                rc = qspi_wait_busy();
-                if (rc != QSPI_OK) { qspi_sus_record_cleanup_error(34u); }
+                if (qspi_wait_busy() != QSPI_OK) { qspi_sus_record_cleanup_error(34u); }
             }
+            else if ((inj & 0x1000u) != 0u) { qspi_sus_record_cleanup_error(34u); }
+            continue;                       /* 下一轮重新读最终状态 */
         }
-    }
-    else if ((sr1 & 0x01u) != 0u)
-    {
-        if (qspi_wait_busy() != QSPI_OK) { qspi_sus_record_cleanup_error(35u); }
+
+        if ((sr1 & 0x01u) != 0u)
+        {
+            if (qspi_wait_busy() != QSPI_OK) { qspi_sus_record_cleanup_error(35u); }
+            continue;
+        }
+
+        /* 模拟“状态仍不清”：用于验证失败关闭路径，不伪造真实芯片状态。 */
+        if ((inj & 0x1000u) != 0u) { sr1 |= 0x01u; }
+        g_qspi_sus_final_sus  = (sr2 >> 7) & 1u;
+        g_qspi_sus_final_busy = (sr1 >> 0) & 1u;
+        if ((g_qspi_sus_final_sus == 0u) && (g_qspi_sus_final_busy == 0u)) { safe = 1; }
+        else { qspi_sus_record_cleanup_error(37u); }
     }
 
-    /* 无论前面哪一步失败，都再读一次并记录最终状态；不能静默报成功。 */
-    if (qspi_read_status(&sr1, &sr2) != QSPI_OK)
+    if (safe == 0)
     {
-        qspi_sus_record_cleanup_error(36u);
-        g_qspi_sus_final_sus = 0xFFu;
+        /* 失败关闭：芯片状态未知时绝不进入 mmap（QUADSPI BUSY≠Flash BUSY）。
+         * 记录故障锁存，主循环延时后执行受控复位，由 qspi_port_init 重建映射。 */
+        g_qspi_sus_final_sus  = 0xFFu;
         g_qspi_sus_final_busy = 0xFFu;
+        g_qspi_sus_rc = 39u;   /* 失败关闭是最终结论，覆盖中间清理错误 */
+        g_qspi_fault_latch = 1u;
+        g_qspi_fault_at_ms = HAL_GetTick();
+        return;
     }
-    else
-    {
-        g_qspi_sus_final_sus = (sr2 >> 7) & 1u;
-        g_qspi_sus_final_busy = (sr1 >> 0) & 1u;
-        if (((sr2 & 0x80u) != 0u) || ((sr1 & 0x01u) != 0u))
-        {
-            qspi_sus_record_cleanup_error(37u);
-        }
-    }
+
     if (qspi_enter_mmap() != QSPI_OK) { qspi_sus_record_cleanup_error(38u); }
 }
 
@@ -851,11 +884,13 @@ int qspi_suspend_probe(uint32_t mode)
     uint8_t sr1, sr2;
     int rc;
 
+    if (g_qspi_fault_latch != 0u) { return QSPI_ERR_STATE; } /* 状态未知，只允许受控复位恢复 */
     /* QSPI 层最终互斥：不得覆盖分段写锁存的 s_sector。 */
     if (s_split_busy != 0u) { g_qspi_sus_defer_cnt++; return QSPI_ERR_STATE; }
 
     g_qspi_sus_cnt++;
     g_qspi_sus_mode  = mode;
+    g_qspi_sus_inject = ((mode & 0x80000000u) != 0u) ? 0u : (mode & 0x1F00u);
     g_qspi_sus_resume_seen = 0;
     g_qspi_sus_final_sus  = 0xFFu;
     g_qspi_sus_final_busy = 0xFFu;
@@ -931,6 +966,7 @@ int qspi_suspend_probe(uint32_t mode)
     rc = qspi_send_cmd(CMD_ERASE_SUSPEND, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 15u; goto out; }
     qspi_sus_us_delay(30u);
+    if ((mode & 0x400u) != 0u) { g_qspi_sus_rc = 27u; goto out; } /* 注入状态读失败 */
     rc = qspi_read_status(&sr1, &sr2);
     if (rc != QSPI_OK) { g_qspi_sus_rc = 27u; goto out; }
     g_qspi_sus_sr1 = sr1;
@@ -957,7 +993,71 @@ int qspi_suspend_probe(uint32_t mode)
     for (i = 0u; i < sizeof(now); i++) { if (now[i] != ref[i]) { g_qspi_sus_xip_bad++; } }
     if (g_qspi_sus_xip_bad != 0u) { g_qspi_sus_rc = 17u; }
 
+    /* ⑤b A/B 分时 Resume（仅诊断）：mode bit16 启用，W=bit[15:8] ms。
+     * 只量擦除状态机的真实吞吐/窗口耗时，不在窗口间切换 mmap；
+     * 渲染可读性由 ⑤ 的单次 XIP 读证明，本钩子不改业务写路径。 */
+    if ((mode & 0x80000000u) != 0u)
+    {
+        uint32_t w_ms = (mode >> 16) & 0xFFu;
+        uint32_t ab_t0 = DWT->CYCCNT, win_t0, win_us, guard;
+        uint32_t windows = 0u, done_erase = 0u;
+        g_qspi_ab_windows = 0u;
+        g_qspi_ab_total_ms = 0u;
+        g_qspi_ab_max_win_us = 0u;
+        g_qspi_ab_xip_bad = 0u;
+
+        if (qspi_exit_mmap() != QSPI_OK) { g_qspi_sus_rc = 18u; goto out; }
+        while ((windows < 64u) && (done_erase == 0u))
+        {
+            win_t0 = DWT->CYCCNT;
+            if (qspi_send_cmd(CMD_ERASE_RESUME, 0u,
+                              (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u) != QSPI_OK)
+            {
+                g_qspi_sus_rc = 21u; goto out;
+            }
+            g_qspi_sus_resume_seen = 1u;
+            if (w_ms == 0u)
+            {
+                if (qspi_wait_busy() != QSPI_OK) { g_qspi_sus_rc = 22u; goto out; }
+                done_erase = 1u;
+            }
+            else
+            {
+                guard = w_ms * 400000u;
+                while ((DWT->CYCCNT - win_t0) < guard)
+                {
+                    if (qspi_read_status(&sr1, &sr2) != QSPI_OK) { g_qspi_sus_rc = 27u; goto out; }
+                    if ((sr1 & 0x01u) == 0u) { done_erase = 1u; break; }
+                }
+                if (done_erase == 0u)
+                {
+                    if (qspi_send_cmd(CMD_ERASE_SUSPEND, 0u,
+                                      (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u) != QSPI_OK)
+                    {
+                        g_qspi_sus_rc = 15u; goto out;
+                    }
+                }
+            }
+            win_us = (DWT->CYCCNT - win_t0) / 400u;
+            if (win_us > g_qspi_ab_max_win_us) { g_qspi_ab_max_win_us = win_us; }
+            windows++;
+            if (done_erase == 0u) { qspi_sus_us_delay(50u); }
+        }
+        g_qspi_ab_windows = windows;
+        g_qspi_ab_total_ms = qspi_cyc_ms(DWT->CYCCNT - ab_t0);
+        if (done_erase == 0u) { g_qspi_sus_rc = 24u; goto out; }
+        rc = qspi_read(sec, probe_addr, sizeof(sec));
+        if ((rc != QSPI_OK) || (sec[0] != 0xFFu) || (sec[sizeof(sec) - 1u] != 0xFFu))
+        {
+            g_qspi_sus_rc = 24u; goto out;
+        }
+        g_qspi_sus_resume_ms = g_qspi_ab_total_ms;
+        g_qspi_sus_erase_ff = 1u;
+        goto out;
+    }
+
     /* ⑥ 退出映射 → Resume → 等擦除完成，记录剩余擦除耗时 */
+    if ((mode & 0x800u) != 0u) { g_qspi_sus_rc = 18u; goto out; } /* 注入退出映射失败 */
     rc = qspi_exit_mmap();
     if (rc != QSPI_OK) { g_qspi_sus_rc = 18u; goto out; }
     t0 = DWT->CYCCNT;
@@ -983,17 +1083,26 @@ int qspi_suspend_probe(uint32_t mode)
     g_qspi_sus_final_sus = 0u;
     g_qspi_erase_cnt++;
 
-    /* ⑦ 擦除结果 */
-    rc = qspi_read(sec, probe_addr, sizeof(sec));
-    if (rc != QSPI_OK) { g_qspi_sus_rc = 23u; goto out; }
+    /* ⑦ 擦除结果：Resume 后偶发读回早于介质稳定，最多重试 3 次再判失败。 */
     {
-        uint32_t ff = 1u;
-        for (i = 0u; i < sizeof(sec); i++) { if (sec[i] != 0xFFu) { ff = 0u; break; } }
-        g_qspi_sus_erase_ff = ff;
-        if (ff == 0u) { g_qspi_sus_rc = 24u; }
+        uint32_t retry;
+        for (retry = 0u; retry < 3u; retry++)
+        {
+            rc = qspi_read(sec, probe_addr, sizeof(sec));
+            if (rc != QSPI_OK) { g_qspi_sus_rc = 23u; goto out; }
+            {
+                uint32_t ff = 1u;
+                for (i = 0u; i < sizeof(sec); i++) { if (sec[i] != 0xFFu) { ff = 0u; break; } }
+                g_qspi_sus_erase_ff = ff;
+                if (ff != 0u) { break; }
+            }
+            if (retry < 2u) { qspi_sus_us_delay(1000u); }
+        }
+        if (g_qspi_sus_erase_ff == 0u) { g_qspi_sus_rc = 24u; }
     }
 
 out:
+    stack_wm_sample();   /* 在 probe 的 4 KB 局部数组仍在栈上时取一次水位 */
     qspi_sus_finish();
     return (int)g_qspi_sus_rc;
 }

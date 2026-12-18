@@ -106,3 +106,18 @@ P2 探测钩子与"页编程可达则不擦除"判据合入后，对受影响的
 
 Storage Service 只改用户数据写路径；图库/BT/音频并发结论沿用 §5，
 写入事务阶段从 UI 回调移入主循环后，回调最大耗时从 43.97 ms 降至 2.77 ms。
+
+## 7. R7 可靠性收口回归（bin `4bd1d08e…` / FLASH 1,724,024 B）
+
+| 用例 | 结果 |
+|---|---|
+| `bak_ioerr_check.py` | PASS：BAK IOERR 时正式/TMP 均保留、无恢复提升；撤销注入后 TMP 正常提升 |
+| `qspi_suspend_probe.py` 正常 / 挂起后 mmap 失败 / 退出 mmap 失败 | PASS |
+| `qspi_suspend_probe.py --inject-hard / --inject-timeout` | PASS：rc=39、故障锁存、状态未知、受控复位 |
+| `loop_concurrency_check.py --jpg --bt-w 160 --bt-h 120` | PASS：JPEG + BT + 音乐 + 触摸，图库 +2、音频三类欠载 0、touch 0→1、fault/shell_rc=0；crc_bad+4 由重传兜住 |
+| `rec_bt_concurrency.py --bt-w 225 --bt-h 153` | PASS：录音无写错、采集无丢失/溢出；BT 字节正确、图库 +1；crc_bad+4 由重传兜住 |
+| 栈水位 | QSPI 探测后最低剩余 27,920 B、溢出 0 |
+| 分时 A/B | W=0/2/8/12 均完成擦除；窗口最大 1.9~42.5 / 2.0 / 8.0 / 12.0 ms；主写路径不变 |
+
+说明：完整 BT 与录音并发均未做到 `g_bt_crc_bad` 零坏块，但文件字节、图像导入、
+音频和采集全部正确；坏块由协议重传恢复，仍是独立 WARN。
