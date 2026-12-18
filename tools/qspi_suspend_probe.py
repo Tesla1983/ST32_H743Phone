@@ -62,6 +62,18 @@ def show(tag, s):
 
 def one(idx, base):
     print("\n--- 第 %d 次探测 ---" % idx)
+    # 防护：探测复用 qspi_port.c 的 s_sector 4KB 缓冲（扫空闲扇区时整扇读进去）。
+    # 若图库导入正处于"扇区已擦除、待下一拍页编程"态（s_split_busy=1），或导入
+    # 本身在跑（g_img_busy=1），触发探测会覆盖待写回的扇区数据 ⇒ 必须等空闲。
+    t0 = time.time()
+    while time.time() - t0 < 15.0:
+        if bench.rd("s_split_busy")[0] == 0 and bench.rd("g_img_busy")[0] == 0:
+            break
+        time.sleep(0.2)
+    else:
+        print("  [FAIL] 15 s 内图库导入未结束（s_split_busy/g_img_busy 仍非 0），"
+              "探测复用 s_sector 会覆盖待写数据，已拒绝触发")
+        return False
     bench.wr("g_qspi_sus_probe", [1])
     t0 = time.time()
     s = None

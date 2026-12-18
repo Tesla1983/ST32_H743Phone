@@ -38,6 +38,10 @@ P1-C 已经把 4 KB 扇区写拆成"读-比对-擦除"拍与"页编程"拍，分
 安全约束见 `qspi_port.c` 探测函数头部注释。诊断量定义在 `src/qspi_port.h`
 （`g_qspi_sus_*`），验收脚本 `tools/qspi_suspend_probe.py`。
 
+⚠ 探测复用 `qspi_port.c` 的 `s_sector` 4 KB 缓冲来扫空闲扇区，因此**必须在图库空闲时
+触发**：脚本在写 `g_qspi_sus_probe` 前会等 `s_split_busy==0 && g_img_busy==0`，
+15 s 等不到就拒绝触发并明确报错，避免覆盖"已擦除待页编程"的扇区数据。
+
 ### 2.2 判据
 
 硬判据：`rc==0`、挂起后 `SR1.BUSY==0`、`xip_bad==0`、`erase_ff==1`、
