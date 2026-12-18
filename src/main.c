@@ -1015,6 +1015,16 @@ int main(void)
          *   非灌库构建里这个函数是空的（g_prov_enabled = 0）。 */
         { PERF_T0(); qspi_provision_poll(); PERF_T1(PERF_SVC_QSPI_PROV); }
 
+        /* P2 擦除挂起可行性探测（SWD 写 g_qspi_sus_probe=1 触发一次，跑完自动清 0）。
+         * 只在显式触发时占用 QSPI 做一次 20h→75h→XIP 读→7Ah 的事实探测，
+         * 不改 qspi_write_begin/prog 主写路径；位置同灌库/导入：渲染之前。 */
+        if (g_qspi_sus_probe != 0u)
+        {
+            uint32_t sus_mode = g_qspi_sus_probe;
+            g_qspi_sus_probe = 0u;
+            (void)qspi_suspend_probe(sus_mode);
+        }
+
         /* 图库导入 / XIP 探针（写 g_img_test 触发，跑完自动清 0）。
          * 位置理由同上：它会擦写 W25Q128 的扇区（每个约 45 ms），期间 XIP 不可读，
          * 必须保证同一拍里不往屏上推内容。见 src/img_store.h 顶部。 */

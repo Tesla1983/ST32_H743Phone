@@ -29,6 +29,11 @@
 #define CMD_FAST_READ_QUAD    0xEBu
 #define CMD_PAGE_PROGRAM_QUAD 0x32u
 #define CMD_SECTOR_ERASE      0x20u
+/* P2 探测：W25Q128JV 的 Erase/Program Suspend(75h) / Resume(7Ah)。
+ * 挂起期间芯片允许读命令与读状态寄存器，禁止写/擦除 ⇒ 理论上可恢复 XIP 渲染。 */
+#define CMD_ERASE_SUSPEND     0x75u
+#define CMD_ERASE_RESUME      0x7Au
+#define PROBE_SECTOR_ADDR     0x00FFF000u   /* §6.4 约定留空的最后 4 KB 扇区 */
 #define CMD_MANUF_DEVICE_ID   0x90u
 #define CMD_JEDEC_ID          0x9Fu
 #define CMD_EXIT_QPI          0xFFu
@@ -112,10 +117,25 @@ volatile uint32_t g_qspi_wr_ms_prog_max   = 0;
 volatile uint32_t g_qspi_wr_ms_erase_last = 0;
 volatile uint32_t g_qspi_wr_ms_prog_last  = 0;
 volatile uint32_t g_qspi_wr_erase_cnt     = 0;
+volatile uint32_t g_qspi_wr_noerase_cnt   = 0;   /* P2：页编程可达而跳过擦除的次数 */
 volatile uint32_t g_qspi_wr_ms_max_at     = 0;   /* 最坏那次：读/擦/写各自的 ms */
 volatile uint32_t g_qspi_wr_max_read      = 0;
 volatile uint32_t g_qspi_wr_max_erase     = 0;
 volatile uint32_t g_qspi_wr_max_prog      = 0;
+
+/* ---- P2 擦除挂起探测诊断量（见 qspi_port.h 说明）---- */
+volatile uint32_t g_qspi_sus_probe     = 0;
+volatile uint32_t g_qspi_sus_cnt       = 0;
+volatile uint32_t g_qspi_sus_rc        = 0;
+volatile uint32_t g_qspi_sus_sr1       = 0;
+volatile uint32_t g_qspi_sus_sr2       = 0;
+volatile uint32_t g_qspi_sus_xip_bad   = 0;
+volatile uint32_t g_qspi_sus_xip_us    = 0;
+volatile uint32_t g_qspi_sus_resume_ms = 0;
+volatile uint32_t g_qspi_sus_erase_ff  = 0;
+volatile uint32_t g_qspi_sus_pre_ff    = 0;
+volatile uint32_t g_qspi_sus_addr      = 0;
+volatile uint32_t g_qspi_sus_mode      = 0;
 
 static uint32_t qspi_cyc_ms(uint32_t cyc)
 {
@@ -606,12 +626,28 @@ int qspi_write(const uint8_t *buf, uint32_t addr, uint32_t len)
     return QSPI_OK;
 }
 
-/* ---- 分段写（见 qspi_port.h 说明）：begin 只读+比对+擦，prog 只页编程 ---- */
+/* ---- 分段写（见 qspi_port.h 说明）：begin 只读+比对+擦，prog 只页编程 ----
+ * P2 精确化（2026-12-18）：NOR 页编程只能把 1 写成 0，因此只有**期望内容想把
+ * 芯片里当前为 0 的位变回 1** 时才必须擦扇区。旧逻辑用"内容不同"判据，
+ * 扇区已是 0xFF（或只补 0 位）时也会白擦 47~49 ms。改按位判据后这类情况
+ * 直接进页编程；三种模式见 qspi_sector_write_mode()。 */
+static uint32_t qspi_sector_write_mode(const uint8_t *chip, const uint8_t *want,
+                                       uint32_t off, uint32_t len)
+{
+    uint32_t i, diff = 0u;
+    for (i = 0u; i < len; i++)
+    {
+        if (chip[off + i] != want[i]) { diff = 1u; }
+        if ((want[i] & (uint8_t)~chip[off + i]) != 0u) { return 2u; }  /* 需要 0→1 ⇒ 必须擦 */
+    }
+    return (diff != 0u) ? 1u : 0u;   /* 1 = 页编程可达；0 = 内容已相同 */
+}
+
 int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len)
 {
-    uint32_t sector, off, i;
+    uint32_t sector, off;
     uint32_t t0, rd_ms, er_ms;
-    int need_erase = 0;
+    uint32_t mode;
     int rc;
 
     if ((buf == NULL) || (len == 0u) || (len > SECTOR_SIZE) ||
@@ -634,9 +670,12 @@ int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len)
     t0 = DWT->CYCCNT;
     if ((off == 0u) && (len == SECTOR_SIZE))
     {
-        /* 整扇区覆盖：旧内容不需要保留，省掉 4 KB 读 */
-        memcpy(s_sector, buf, SECTOR_SIZE);
-        need_erase = 1;
+        /* 整扇覆盖：也要读一次现状，用来判断"能不能不擦直接页编程"。 */
+        rc = qspi_read(s_sector, sector * SECTOR_SIZE, SECTOR_SIZE);
+        rd_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
+        if (rd_ms > g_qspi_wr_ms_read_max) { g_qspi_wr_ms_read_max = rd_ms; }
+        if (rc != QSPI_OK) { return rc; }
+        mode = qspi_sector_write_mode(s_sector, buf, 0u, SECTOR_SIZE);
     }
     else
     {
@@ -644,13 +683,22 @@ int qspi_write_begin(const uint8_t *buf, uint32_t addr, uint32_t len)
         rd_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
         if (rd_ms > g_qspi_wr_ms_read_max) { g_qspi_wr_ms_read_max = rd_ms; }
         if (rc != QSPI_OK) { return rc; }
-        for (i = 0u; i < len; i++)
-        {
-            if (s_sector[off + i] != buf[i]) { need_erase = 1; break; }
-        }
-        if (need_erase != 0) { memcpy(s_sector + off, buf, len); }
+        mode = qspi_sector_write_mode(s_sector, buf, off, len);
+        if (mode != 0u) { memcpy(s_sector + off, buf, len); }
     }
-    if (need_erase == 0) { return QSPI_OK; }   /* 内容相同 ⇒ 无需写 */
+    if (mode == 0u) { return QSPI_OK; }      /* 内容已相同 ⇒ 无需写 */
+
+    if (mode == 1u)
+    {
+        /* 页编程可达：不必擦 47~49 ms，直接锁存扇区待下一拍 prog 写回。 */
+        if (off == 0u && len == SECTOR_SIZE) { memcpy(s_sector, buf, SECTOR_SIZE); }
+        s_split_sector = sector;
+        s_split_busy   = 1u;
+        g_qspi_wr_noerase_cnt++;
+        return 1;
+    }
+
+    if (off == 0u && len == SECTOR_SIZE) { memcpy(s_sector, buf, SECTOR_SIZE); }
 
     t0 = DWT->CYCCNT;
     rc = qspi_erase_sector(sector);
@@ -692,6 +740,134 @@ int qspi_write_prog(void)
 void qspi_write_cancel(void)
 {
     s_split_busy = 0u;
+}
+
+/* ===================== P2 擦除挂起探测（SWD 触发，不改主写路径）=====================
+ *
+ * 目的：回答"擦除 47~49 ms 单拍阻塞能不能靠 75h 挂起让 XIP 恢复"这个事实问题。
+ * 序列：indirect 读参考 → WREN → 20h 发起擦除（**不等待芯片 BUSY**）→ 75h 挂起
+ *       → 读 SR1/SR2 → enter_mmap → XIP 读常量区比对 → exit_mmap → 7Ah → wait_busy。
+ *
+ * 安全约束：
+ *   · 从末端扇区往下扫 32 个候选，只用**整扇 4KB 全 0xFF** 的空闲扇区（实测
+ *     0x00FFF000 已被早期自检写过，不能写死）；擦完仍全空，无需备份写回；
+ *   · 只有确认 SR1.BUSY 已落（挂起成功）才允许 enter_mmap + XIP 读，否则宁可
+ *     等擦除自然完成，避免"芯片 BUSY 时恢复映射"把 CPU 卡死在 XIP 读上；
+ *   · 任何出口都先 wait_busy 再 enter_mmap，保证主循环下一拍 XIP 可读。
+ * =========================================================================== */
+static void qspi_sus_us_delay(uint32_t us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t span  = us * 400u;      /* HCLK 400 MHz ⇒ 400 cyc/us */
+    while ((DWT->CYCCNT - start) < span) { }
+}
+
+static void qspi_sus_finish(void)
+{
+    (void)qspi_wait_busy();          /* 有上限，见 WAIT_BUSY_LOOPS */
+    (void)qspi_enter_mmap();
+}
+
+int qspi_suspend_probe(uint32_t mode)
+{
+    uint8_t ref[64], now[64], sec[64];
+    uint32_t i, t0, probe_addr;
+    uint8_t sr1, sr2;
+    int rc;
+
+    g_qspi_sus_cnt++;
+    g_qspi_sus_mode  = mode;
+    g_qspi_sus_rc    = 0;
+    g_qspi_sus_sr1   = 0;
+    g_qspi_sus_sr2   = 0;
+    g_qspi_sus_xip_bad   = 0;
+    g_qspi_sus_xip_us    = 0;
+    g_qspi_sus_resume_ms = 0;
+    g_qspi_sus_erase_ff  = 0;
+    g_qspi_sus_pre_ff    = 0;
+    g_qspi_sus_addr      = 0;
+
+    rc = qspi_ensure_indirect();
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 10u; goto out; }
+
+    /* ① 参考值：字模区开头 64B（indirect 读），稍后 XIP 读要比对 */
+    rc = qspi_read(ref, 0u, sizeof(ref));
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 11u; goto out; }
+
+    /* ② 防破坏：从最后一扇区往下扫 32 个候选，选第一个**整扇 4KB 全 0xFF** 的。
+     * 实测 0x00FFF000 并非空白（早期参照工程自检写过），故不能写死一个扇区；
+     * 选中者本来全空，擦完仍全空 ⇒ 无需备份/写回，也不会动任何 XIP 常量或图库数据。 */
+    {
+        uint32_t k;
+        probe_addr = 0u;
+        for (k = 0u; k < 32u; k++)
+        {
+            uint32_t a = PROBE_SECTOR_ADDR - k * SECTOR_SIZE;
+            uint32_t ff = 1u;
+            rc = qspi_read(s_sector, a, SECTOR_SIZE);
+            if (rc != QSPI_OK) { g_qspi_sus_rc = 19u; goto out; }
+            for (i = 0u; i < SECTOR_SIZE; i++) { if (s_sector[i] != 0xFFu) { ff = 0u; break; } }
+            if (ff != 0u) { probe_addr = a; break; }
+        }
+        g_qspi_sus_addr   = probe_addr;
+        g_qspi_sus_pre_ff = (probe_addr != 0u) ? 1u : 0u;
+        if (probe_addr == 0u) { g_qspi_sus_rc = 20u; goto out; }
+    }
+
+    /* ③ 发起擦除：只发命令，绝不 qspi_wait_busy()（等了就还是一拍 47ms） */
+    rc = qspi_send_cmd(CMD_WRITE_ENABLE, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 13u; goto out; }
+    rc = qspi_send_cmd(CMD_SECTOR_ERASE, probe_addr,
+                       (0u << 6) | (ADDR_WIDTH_24BIT << 4) | (1u << 2) | (1u << 0), 0u);
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 14u; goto out; }
+
+    /* ④ 立刻挂起，等 tSUS 后读状态 */
+    rc = qspi_send_cmd(CMD_ERASE_SUSPEND, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 15u; goto out; }
+    qspi_sus_us_delay(30u);
+    sr1 = qspi_read_sr(1u);
+    sr2 = qspi_read_sr(2u);
+    g_qspi_sus_sr1 = sr1;
+    g_qspi_sus_sr2 = sr2;
+
+    if ((sr1 & 0x01u) != 0u) { g_qspi_sus_rc = 12u; goto out; }  /* BUSY 未落 ⇒ 挂起失败 */
+
+    /* ⑤ 挂起期间恢复 XIP 并读 64B：这是"能否边擦边渲染"的关键证据 */
+    rc = qspi_enter_mmap();
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 16u; goto out; }
+    {
+        volatile uint8_t *xip = (volatile uint8_t *)QSPI_XIP_BASE;
+        t0 = DWT->CYCCNT;
+        for (i = 0u; i < sizeof(now); i++) { now[i] = xip[i]; }
+        g_qspi_sus_xip_us = (DWT->CYCCNT - t0) / 400u;
+    }
+    for (i = 0u; i < sizeof(now); i++) { if (now[i] != ref[i]) { g_qspi_sus_xip_bad++; } }
+    if (g_qspi_sus_xip_bad != 0u) { g_qspi_sus_rc = 17u; }
+
+    /* ⑥ 退出映射 → Resume → 等擦除完成，记录剩余擦除耗时 */
+    rc = qspi_exit_mmap();
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 18u; goto out; }
+    t0 = DWT->CYCCNT;
+    rc = qspi_send_cmd(CMD_ERASE_RESUME, 0u, (0u << 6) | (0u << 4) | (0u << 2) | (1u << 0), 0u);
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 21u; goto out; }
+    rc = qspi_wait_busy();
+    g_qspi_sus_resume_ms = qspi_cyc_ms(DWT->CYCCNT - t0);
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 22u; goto out; }
+    g_qspi_erase_cnt++;
+
+    /* ⑦ 擦除结果 */
+    rc = qspi_read(sec, probe_addr, sizeof(sec));
+    if (rc != QSPI_OK) { g_qspi_sus_rc = 23u; goto out; }
+    {
+        uint32_t ff = 1u;
+        for (i = 0u; i < sizeof(sec); i++) { if (sec[i] != 0xFFu) { ff = 0u; break; } }
+        g_qspi_sus_erase_ff = ff;
+        if (ff == 0u) { g_qspi_sus_rc = 24u; }
+    }
+
+out:
+    qspi_sus_finish();
+    return (int)g_qspi_sus_rc;
 }
 
 /* ===================== memory-mapped（XIP）===================== */

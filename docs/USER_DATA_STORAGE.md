@@ -26,8 +26,8 @@ CHAT_<号码>.TXT    YMCHAT,2,<gen>,<CRC32 8hex>,<len>\n    + 每行 "me\t消息
 - 旧 v1（`<NAME>,1\n` + 正文，无 CRC/代数）仍可读，下次保存升级 v2；v1 的代数按 0 参与恢复选择。
 - 写前把姓名/号码/任务/消息里的 `\t`、`\r`、`\n` 替换为空格，防行结构被注入。
 - 聊天仅保留最新约 1.5 KB 的整行（超出丢最旧行），避免 Append 无界增长。
-- 缓存与 2×2 KB 缓冲放 SRAM2 `.bss_sram2`（不挤 DTCM heap0；当前 heap0 37,624 B，
-  距 36,864 B 门槛仅 **760 B**）。
+- 缓存与 2×2 KB 缓冲放 SRAM2 `.bss_sram2`（不挤 DTCM heap0；当前 heap0 37,576 B，
+  距 36,864 B 门槛仅 **712 B**）。
 - 分层：UI 只调 `phone_shell_board.h` 的 `BoardContacts_* / BoardTasks_* / BoardChat_*`；
   宿主构建由 `host_check/host_board_stub.c` 提供同默认值内存桩。
 
@@ -96,8 +96,8 @@ CHAT_<号码>.TXT    YMCHAT,2,<gen>,<CRC32 8hex>,<len>\n    + 每行 "me\t消息
 > （写代码路径在检查点直接退出，留下与断电相同的卡上文件组合），再配合 `probe-rs reset`
 > 冷重启验证恢复逻辑；不是物理切断整板电源。若要测物理断电需额外硬件（USB 开关/继电器）。
 
-- 当前固件：bin `525ac2e5…` / elf `440d02fd…`，FLASH **1,714,376 B（81.75%）**；
-  DTCM 静态 44,288 B、heap0 37,624 B；SRAM2 93,904 B（71.64%）。
+- 当前固件：bin `c0a11d89…` / elf `984db14c…`，FLASH **1,715,368 B（81.80%）**；
+  DTCM 静态 44,336 B、heap0 37,576 B；SRAM2 93,904 B（71.64%）。
 
 ## 5. 已知边界 / 后续
 

@@ -337,3 +337,22 @@ python tools/loop_concurrency_check.py --keep-gallery   # 不清空图库（计�
 
 体验项仍保留：导入窗口 `g_tick_ms_max` 59~82 ms、`over20` 30~50 拍（QSPI 擦除 47~49 ms
 仍是单拍大头），属 P2 体验优化（预擦除/擦除挂起），不影响音频与数据正确性。
+
+## 11. P2 擦除挂起探测与精确化擦除判据（2026-12-18）
+
+针对 §10 末尾的体验项，先量后改，完整数据、量化模型与方案对比见
+`docs/QSPI_ERASE_SUSPEND_PLAN.md`：
+
+- 新增 `qspi_suspend_probe()`（SWD 写 `g_qspi_sus_probe` 触发一次）与
+  `tools/qspi_suspend_probe.py`：自动挑选整扇全 0xFF 的空闲扇区，
+  验证 `0x20` 擦除 → `0x75` 挂起 → 恢复 mmap → XIP 读 → `0x7A` Resume 全流程；
+- 板上 3 次全 PASS：挂起后 `SR1.BUSY=0`、`SR2=0x82`（SUS=1/QE=1），
+  挂起期间 XIP 读 64 B 仅 2 µs、零失配，Resume 后擦除完成、`g_fault=0`、
+  主循环继续；**但 Resume 后仍需 42~43 ms 忙等** ⇒ 挂起可让 XIP 恢复，
+  却不能无损消除擦除时间，分时 Resume 必然拉长导入总时长（吞吐换延迟）；
+- 因此本轮**不实施分时 Resume**，只落地零风险的 `qspi_sector_write_mode()`
+  按位判据：NOR 页编程只能 1→0，仅当期望内容需要把 0 变 1 时才擦扇区
+  （`g_qspi_wr_noerase_cnt` 计数）；`qspi_write_begin` 返回值 1 的语义
+  扩为"扇区已就绪待页编程"，`qspi_write_prog` 不变；
+- 结论：导入窗口帧间隔仍是 P2 WARN，若要继续需按 §11 文档的 W 参数实测取舍
+  （推荐先试 W=12 ms），本轮不做产品体验层面的默认替换。

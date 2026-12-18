@@ -2485,5 +2485,14 @@
 # text 1,709,836 -> +2,196 B; FLASH 1,714,376 B (81.75%); DTCM static 44,288; heap0 37,624; SRAM2 93,904.
 # verified: user_data_check PASS (stage 1/2/3, bad TMP, BAK rollback, corrupt chat, IO err);
 # concurrency matrix docs/CONCURRENCY_MATRIX.md PASS; verify_board_image full match.
-525ac2e5c57260a02e661e95ea037a683ca3179a64c1650d639b01ba7c3282a5  ymgui-h743.bin
-440d02fd57f35c2385cef82f195b10d50cafc6044f29c564d17853004c9ed04c  ymgui-h743.elf
+# [2026-12-18 P2 探测: QSPI 擦除挂起事实探测钩子 + 精确化擦除判据]
+# 新增 g_qspi_sus_* 诊断量与 qspi_suspend_probe()（SWD 显式触发，不改主写路径的默认行为）；
+# qspi_write_begin 的 need_erase 改按位判据：仅当期望内容需要把 0 变 1 时才擦扇区，
+# 页编程可达时直接进 prog（g_qspi_wr_noerase_cnt 计数）。
+# text 1,710,692 -> 1,710,828 (+136 B); FLASH 1,715,368 B (81.80%);
+# DTCM static 44,336; heap0 37,576 (门槛 36,864，余 712); SRAM2 93,904 不变。
+# 上板：qspi_suspend_probe.py --repeat 3 PASS（SR1.BUSY=0/SR2.SUS=1/XIP 0 失配/
+# Resume 擦除完成）；img_slice_check / jpeg_check / loop_concurrency_check --no-bt 回归见提交说明；
+# check_size_budget.py stm32 PASS；verify_board_image 全量一致。
+c0a11d8910768b9cb2a9c83d041656d8f7b9aa1f6feb04cc6364dfccee2dd3ca  ymgui-h743.bin
+984db14c19384ed28a99bb5a4573a2f26ad1f1a77b06f29bd72a095d35592fe2  ymgui-h743.elf

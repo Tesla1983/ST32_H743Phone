@@ -1,0 +1,131 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""P2 事实探测：W25Q128 擦除挂起(75h/7Ah)期间能否恢复 XIP 读。
+
+背景
+----
+导入窗口单拍 47~49 ms 全花在 qspi_erase_sector() 的 wait_busy() 上（4 KB 扇区擦除）。
+`docs/CONCURRENCY_MATRIX.md` 与 `docs/MAIN_LOOP_LATENCY_PLAN.md` §10 把它列为
+P2 体验项（预擦除/擦除挂起）。本脚本**先量后改**：不改主写路径，只触发固件里
+独立的 SWD 钩子，用留空扇区验证芯片与 QUADSPI 控制器是否支持
+"发起擦除 → 挂起 → 恢复 mmap → XIP 读常量区 → Resume → 擦除完成"。
+
+用法
+----
+    python tools/qspi_suspend_probe.py            # 触发一次并判定
+    python tools/qspi_suspend_probe.py --repeat 3 # 连跑 3 次看稳定性
+
+判据（硬）
+--------
+    g_qspi_sus_rc == 0；sr1.BUSY == 0；xip_bad == 0；erase_ff == 1；
+    探测后 g_fault == 0 且 g_loop_count 仍在涨（系统没被 XIP 读卡死）。
+    sr2.SUS 位、resume_ms、xip_us 作为证据打印，不作硬判据（不同 W25Q128
+    批次 SR2 位定义可能有差异，以挂起后 BUSY 落 + XIP 读正确为准）。
+"""
+import sys
+import time
+
+sys.path.insert(0, "tools")
+import bench  # noqa: E402
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+KEYS = [
+    "g_qspi_sus_cnt", "g_qspi_sus_rc", "g_qspi_sus_sr1", "g_qspi_sus_sr2",
+    "g_qspi_sus_xip_bad", "g_qspi_sus_xip_us", "g_qspi_sus_resume_ms",
+    "g_qspi_sus_erase_ff", "g_qspi_sus_pre_ff", "g_qspi_sus_mode",
+    "g_qspi_sus_addr", "g_qspi_erase_cnt", "g_qspi_wr_ms_erase_max", "g_tick_ms_max",
+    "g_fault", "g_loop_count", "g_qspi_mm_ok",
+]
+
+
+def snap():
+    return dict(zip(KEYS, [bench.rd(k)[0] for k in KEYS]))
+
+
+def show(tag, s):
+    print("[%s] cnt=%d rc=%d sr1=0x%02x sr2=0x%02x xip_bad=%d xip_us=%d "
+          "resume_ms=%d erase_ff=%d pre_ff=%d mode=%d addr=0x%06x erase_cnt=%d "
+          "wr_erase_max=%d tick_max=%d fault=%d loop=%d mm_ok=%d"
+          % (tag, s["g_qspi_sus_cnt"], s["g_qspi_sus_rc"],
+             s["g_qspi_sus_sr1"] & 0xFF, s["g_qspi_sus_sr2"] & 0xFF,
+             s["g_qspi_sus_xip_bad"], s["g_qspi_sus_xip_us"],
+             s["g_qspi_sus_resume_ms"], s["g_qspi_sus_erase_ff"],
+             s["g_qspi_sus_pre_ff"], s["g_qspi_sus_mode"],
+             s["g_qspi_sus_addr"], s["g_qspi_erase_cnt"], s["g_qspi_wr_ms_erase_max"],
+             s["g_tick_ms_max"], s["g_fault"], s["g_loop_count"],
+             s["g_qspi_mm_ok"]))
+
+
+def one(idx, base):
+    print("\n--- 第 %d 次探测 ---" % idx)
+    bench.wr("g_qspi_sus_probe", [1])
+    t0 = time.time()
+    s = None
+    while time.time() - t0 < 15.0:
+        s = snap()
+        if s["g_qspi_sus_cnt"] > base["g_qspi_sus_cnt"]:
+            break
+        time.sleep(0.15)
+    if s is None or s["g_qspi_sus_cnt"] <= base["g_qspi_sus_cnt"]:
+        print("[FAIL] 15 s 内 g_qspi_sus_cnt 未增加（主循环没跑 / 钩子未触发）")
+        return False
+    time.sleep(0.4)          # 让主循环多跑几拍，确认没卡死
+    s = snap()
+    show("结果", s)
+
+    fails = []
+    if s["g_qspi_sus_rc"] != 0:
+        fails.append("rc=%d（阶段错误，见 qspi_port.c 探测函数）" % s["g_qspi_sus_rc"])
+    if s["g_qspi_sus_pre_ff"] != 1:
+        fails.append("pre_ff=0：末端 32 个候选扇区都非空，固件已拒擦（防破坏设计生效）")
+    if (s["g_qspi_sus_sr1"] & 1) != 0:
+        fails.append("挂起后 SR1.BUSY 仍为 1 ⇒ 75h 未生效")
+    if s["g_qspi_sus_xip_bad"] != 0:
+        fails.append("挂起期间 XIP 读 %d 字节失配" % s["g_qspi_sus_xip_bad"])
+    if s["g_qspi_sus_erase_ff"] != 1:
+        fails.append("Resume 后扇区未擦成 0xFF")
+    if s["g_fault"] != 0:
+        faults = bench.rd("g_fault")[0]
+        fails.append("g_fault=%d" % faults)
+    if s["g_qspi_mm_ok"] != 1:
+        fails.append("g_qspi_mm_ok=%d（映射未恢复）" % s["g_qspi_mm_ok"])
+    l1 = s["g_loop_count"]
+    time.sleep(0.3)
+    l2 = bench.rd("g_loop_count")[0]
+    if l2 <= l1:
+        fails.append("g_loop_count 停滞（%d→%d），XIP 读把主循环卡住了" % (l1, l2))
+
+    print("证据：探测扇区 0x%06X，SR2.SUS(bit7)=%d，Resume 后擦除剩余耗时 %d ms，"
+          "挂起期间 XIP 读 64B 用时 %d us，探测拍 tick_max 增量=%d ms"
+          % (s["g_qspi_sus_addr"], 1 if (s["g_qspi_sus_sr2"] & 0x80) else 0,
+             s["g_qspi_sus_resume_ms"], s["g_qspi_sus_xip_us"],
+             s["g_tick_ms_max"] - base["g_tick_ms_max"]))
+    if fails:
+        for f in fails:
+            print("  [FAIL] " + f)
+        return False
+    print("  [PASS] 擦除挂起期间 XIP 读正常，Resume 能完成擦除")
+    return True
+
+
+def main():
+    repeat = 1
+    if "--repeat" in sys.argv:
+        repeat = int(sys.argv[sys.argv.index("--repeat") + 1])
+    base = snap()
+    show("基线", base)
+    ok = True
+    for i in range(1, repeat + 1):
+        if not one(i, base):
+            ok = False
+        base = snap()
+    print("\n==== %s（%d 次）====" % ("PASS" if ok else "FAIL", repeat))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

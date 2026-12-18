@@ -1,8 +1,9 @@
 # 全系统并发验收矩阵（P0，2026-12-18）
 
-对应第三轮评审的"四重并发验收"补齐项。所有用例均在当前固件
+对应第三轮评审的"四重并发验收"补齐项。下列用例均在当时的固件
 （bin `525ac2e5…` / FLASH 1,714,376 B）上板实测，硬件为 STM32H743VIT6 小板 +
 W25Q128 XIP + TF 卡 + ES8311 + ESP32-S3（WiFi/SPI 上行，ESP-IDF v6.1）。
+其后固件变更与回归结论见 §4。
 
 ## 1. 测试矩阵与结果
 
@@ -29,6 +30,9 @@ W25Q128 XIP + TF 卡 + ES8311 + ESP32-S3（WiFi/SPI 上行，ESP-IDF v6.1）。
 2. **导入期间 UI 帧间隔**：JPEG/蓝牙导入窗口内 `g_tick_ms_max` 59~82 ms、
    `g_tick_ms_over20` 30~50 拍（主因仍是 QSPI 扇区擦除 47~49 ms 与整拍调度），
    音频不受影响。此项是体验优化（P2 QSPI 预擦除/擦除挂起），不是本轮功能失败。
+   2026-12-18 已上板证明 75h 挂起可行但**不能无损降卡顿**（Resume 仍需 42~43 ms），
+   量化权衡与结论见 `docs/QSPI_ERASE_SUSPEND_PLAN.md`；本轮只落地零风险的
+   "页编程可达则不擦除"判据，见 §4。
 3. **蓝牙服务单拍耗时**：四重并发时 `BT` 服务 max 14~22 ms（含 FAT 写入/分片），
    `WAV` max 43 ms（补两块策略）；均未造成音频欠载。
 4. 录音并发测试会新增录音文件（`REC_xxxx.WAV`），测试后不自动删除（验收脚本保持只读清理范围）；
@@ -57,3 +61,21 @@ python tools/storage_audio_concurrency.py
 >
 > 新增/调整的工具：`tools/loop_concurrency_check.py --jpg`（+ `g_bt_crc_bad` 增量证据）、
 > `tools/rec_bt_concurrency.py`、`tools/bt_failover_check.py`、`tools/storage_audio_concurrency.py`。
+
+## 4. 后续固件变更的回归（2026-12-18，bin `c0a11d89…` / FLASH 1,715,368 B）
+
+P2 探测钩子与"页编程可达则不擦除"判据合入后，对受影响的热路径重跑：
+
+| 用例 | 结果 |
+|---|---|
+| `tools/qspi_suspend_probe.py --repeat 2` | PASS：SR1.BUSY=0 / SR2.SUS=1 / XIP 0 失配 / Resume 擦除完成 / `g_fault=0` |
+| `tools/img_slice_check.py` | PASS：192×128 BMP，26 切片、`slice_ms_max=50 ms`、`tick_max=52 ms`、像素失配 0、重复导入 rc=17 |
+| `tools/jpeg_check.py` | PASS：240×180 与 284×230 解码误差与改前一致（平坦区平均 2.72/2.73、超差 0），640×480 拒收 rc=7 |
+| `tools/loop_concurrency_check.py --jpg --w 284 --h 230 --no-bt` | PASS（0 失败）：JPEG 85 切片 / 130,640 B、音频三类欠载 0、触摸 0→1、`g_fault=0`；`tick_max=59 ms`、`over20=28`、`img_slice_ms_max=50 ms` |
+| `ci/check_size_budget.py stm32` | PASS：FLASH 81.80%、heap0 37,576 B（门槛 36,864） |
+| `ci/check_firmware_hash.py` / `host_check/ci_check_host.sh` | PASS 2/2；13/13 raw565 两遍逐字节一致 |
+
+**结论**：精确化擦除判据对现有图库导入没有行为变化（`g_qspi_wr_noerase_cnt=0`，
+因待写扇区都含旧数据、确实需要擦除），诊断量 `g_qspi_wr_ms_erase_max=47 ms` /
+`prog_max=7 ms` 与 P1-C 基线一致；导入窗口 WARN 2 的口径不变，治理取舍见
+`docs/QSPI_ERASE_SUSPEND_PLAN.md`。

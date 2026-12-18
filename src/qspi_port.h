@@ -71,7 +71,8 @@ int qspi_erase_sector(uint32_t sector);        /* 参数是**扇区号**，不�
  *   q = qspi_write_begin(buf, addr, len);
  *     q < 0  : 错误码
  *     q == 0 : 扇区内容本来就与 buf 一致，无需写（整次操作已完成）
- *     q == 1 : 已擦除并在内部锁存整扇区数据 ⇒ 稍后（下一拍）必须调 qspi_write_prog()
+ *     q == 1 : 扇区已就绪（已擦除，或 P2 判据证明页编程可达而无需擦除）并锁存整扇区数据
+ *              ⇒ 稍后（下一拍）必须调 qspi_write_prog()
  *   q = qspi_write_prog();  0 = 写完成；<0 = 错误码。
  * 注意：begin/prog 会退出 memory-mapped 模式且**不自动恢复**；调用方在返回主循环前
  *       必须自己 qspi_enter_mmap()（img_store_poll 末尾兜底）。prog 可在不同主循环
@@ -93,7 +94,27 @@ int qspi_exit_mmap(void);
  * 返回 QSPI_OK 表示 ② 通过且 ① 的失配数为 0。 */
 int qspi_port_verify(void);
 
+/* ---- P2 探测（2026-12-18）：W25Q128 擦除挂起 0x75 / 恢复 0x7A ----
+ * 只由 SWD 写 g_qspi_sus_probe 触发一次，从 0x00FFF000 往下扫 32 个扇区、
+ * 选第一个整扇全 0xFF 的空闲扇区（实测最后扇区已被早期自检写过），
+ * 验证：发擦除→挂起→SR2.SUS→挂起期间 XIP 读常量区→Resume→擦除完成。
+ * 不改 qspi_write_begin/prog 现有写路径；结论决定是否需要把擦除分时化。 */
+int qspi_suspend_probe(uint32_t mode);
+
 /* ---- 供 SWD 阅读的量 ---- */
+extern volatile uint32_t g_qspi_sus_probe;      /* 写 1 触发一次探测，跑完自动清 0 */
+extern volatile uint32_t g_qspi_sus_cnt;        /* 已执行次数 */
+extern volatile uint32_t g_qspi_sus_rc;         /* 0 = 全通过；>0 = 阶段错误码 */
+extern volatile uint32_t g_qspi_sus_sr1;        /* 挂起后 SR1（期望 BUSY=0） */
+extern volatile uint32_t g_qspi_sus_sr2;        /* 挂起后 SR2（期望 SUS=1，即 bit7） */
+extern volatile uint32_t g_qspi_sus_xip_bad;    /* 挂起期间 XIP 读与 indirect 参考值的失配字节数 */
+extern volatile uint32_t g_qspi_sus_xip_us;     /* 挂起期间 XIP 读 64B 耗时（us） */
+extern volatile uint32_t g_qspi_sus_resume_ms;  /* 0x7A 后等擦除完成的耗时 */
+extern volatile uint32_t g_qspi_sus_erase_ff;   /* Resume 后扇区前 64B 全 0xFF = 1 */
+extern volatile uint32_t g_qspi_sus_pre_ff;     /* 探测**前**选中扇区整扇全 0xFF = 1（否则拒擦，防破坏） */
+extern volatile uint32_t g_qspi_sus_addr;       /* 实际选中的探测扇区字节地址（0 = 未找到空闲扇区） */
+extern volatile uint32_t g_qspi_sus_mode;       /* 最近一次探测的 mode */
+
 extern volatile uint32_t g_qspi_rc;          /* qspi_port_init 返回值 */
 extern volatile uint32_t g_qspi_jedec;       /* 0x9F 三字节，期望 0x00EF4018 */
 extern volatile uint32_t g_qspi_id90;        /* 0x90 两字节，期望 0xEF17 */

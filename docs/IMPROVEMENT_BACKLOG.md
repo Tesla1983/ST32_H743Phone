@@ -80,3 +80,16 @@
 | R4-P0-2 | **读取错误状态区分与防覆盖** | `US_ST_OK/NF/CORRUPT/IOERR`（`g_db_status`）；通讯录/待办读错显示默认但封锁保存（返回 -5），保存前重试恢复；聊天读错 Load/Append 均负值拒绝、绝不重建截断历史；`g_db_inj_io` 注入读错验证不覆盖原文件 | ✅ 已实施（2026-12-18） |
 | R4-P0-3 | **四重并发与全矩阵实测** | 补 `--jpg` + 新增 `rec_bt_concurrency.py` / `bt_failover_check.py` / `storage_audio_concurrency.py`；音乐+JPEG+触摸、音乐+JPEG+蓝牙+触摸、录音+蓝牙、蓝牙中 SPI 失联、用户数据+音乐全 PASS，音频/采集欠载 0、文件与图库校验正确；`g_bt_crc_bad` 重传与导入卡顿按 WARN 如实记录（`docs/CONCURRENCY_MATRIX.md`） | ✅ 已实施（2026-12-18） |
 | R4-P0-4 | **CI 翻译表检查 + 尺寸文档统一** | `tools/check_lang_keys.py` 未引用条目降为提示（rc=0）、缺键仍 rc=1；workflow `host-check` job 新增翻译键检查步骤；`SIZE_BUDGET.md` / `USER_DATA_STORAGE.md` 数字统一到当前固件（FLASH 1,714,376 B 81.75%、heap0 37,624 B、SRAM2 93,904 B） | ✅ 已实施（2026-12-18） |
+
+## 第五轮 P2（导入卡顿治理，2026-12-18）
+
+| # | 项 | 动作 / 验收 | 状态 |
+|---|---|---|---|
+| R5-P2-1 | **QSPI 擦除挂起可行性探测** | 新增 `qspi_suspend_probe()` 钩子 + `tools/qspi_suspend_probe.py` + `docs/QSPI_ERASE_SUSPEND_PLAN.md`；板上 3 次 PASS（SR1.BUSY=0、SR2.SUS=1、挂起期间 XIP 读 64B 仅 2µs 零失配、Resume 擦除完成、g_fault=0），同时证实 **Resume 仍需 42~43 ms**，分时 Resume 会把导入时长放大 1.4~7 倍 | ✅ 已实施（探测与结论） |
+| R5-P2-2 | **精确化擦除判据（零风险）** | `qspi_sector_write_mode()` 按位判断：仅当期望内容需要 0→1 时才擦扇区，页编程可达则直接进 `qspi_write_prog`（`g_qspi_wr_noerase_cnt`）；`qspi_write_begin` 返回 1 语义扩为"扇区已就绪待页编程"；img_slice/jpeg/并发回归验证 | ✅ 已实施（2026-12-18） |
+| R5-P2-3 | **分时 Resume 上主路径** | 需按 `QSPI_ERASE_SUSPEND_PLAN.md` §4 选 W（推荐 12 ms）实测 `g_tick_ms_max` / 导入墙钟 / 音频欠载后再决定是否替换；属产品体验取舍，**不默认采纳** | ⏸ 待取舍 |
+| R5-P2-4 | **g_bt_crc_bad 零坏块** | 四重并发 +5~13（单跑也 +3，重传兜住）；需调 SPI 时钟/CS gap 或协议增强 | ⏸ 待立项 |
+
+> 本轮口径：探测证明机制可行 ≠ 应该实施。用户此前已因"导入会拖到曲目结束"否决 S5
+> 延后擦写（`MAIN_LOOP_LATENCY_PLAN.md` §8.4），对导入总时长敏感，故 P2 只做
+> 无副作用的判据优化与事实留证，不替用户拍板吞吐/延迟取舍。
