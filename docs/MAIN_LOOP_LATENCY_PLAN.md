@@ -54,6 +54,7 @@
 | 9 | `PERF_SVC_IMG_MK` | `img_store_mk_poll()` | 每拍（仅测试夹具用） |
 | 10 | `PERF_SVC_QSPI_PROV` | `qspi_provision_poll()` | 每拍（未灌库构建为空） |
 | 11 | `PERF_SVC_PWM` | 亮度计算 + `bl_pwm_tick()` | 每拍 |
+| 12 | `PERF_SVC_DB` | `user_store_poll()` | 每拍（R10-10 新增；Storage Service 分阶段推进） |
 
 不纳入槽位（属于一次性测试钩子，但会计入 `loop busy`）：
 `fatfs_bench_poll`、`sd_bench_poll`、`run_dma_bench`、`audio_test_poll`、`run_render_micro`、
@@ -63,11 +64,11 @@
 ### 2.3 全局 ABI（`src/main.c`，普通 `.bss`，~224 B）
 
 ```c
-#define PERF_SVC_N 12
+#define PERF_SVC_N 13
 enum {
     PERF_SVC_TOUCH = 0, PERF_SVC_UART, PERF_SVC_RNG, PERF_SVC_SPI, PERF_SVC_BT,
     PERF_SVC_RENDER, PERF_SVC_WAV, PERF_SVC_REC, PERF_SVC_IMG, PERF_SVC_IMG_MK,
-    PERF_SVC_QSPI_PROV, PERF_SVC_PWM
+    PERF_SVC_QSPI_PROV, PERF_SVC_PWM, PERF_SVC_DB
 };
 extern volatile uint32_t g_perf_svc_cyc_max[PERF_SVC_N];   /* 该槽最长一次（DWT 周期） */
 extern volatile uint32_t g_perf_svc_ms_max[PERF_SVC_N];    /* 同上的毫秒值（只在新 max 时算） */
@@ -356,3 +357,70 @@ python tools/loop_concurrency_check.py --keep-gallery   # 不清空图库（计�
   扩为"扇区已就绪待页编程"，`qspi_write_prog` 不变；
 - 结论：导入窗口帧间隔仍是 P2 WARN，若要继续需按 §11 文档的 W 参数实测取舍
   （推荐先试 W=12 ms），本轮不做产品体验层面的默认替换。
+
+---
+
+## 12. R10-10 帧耗时细分（2026-12-19）
+
+§2 的服务槽只回答"每个**服务**最长占多少"，回答不了"**这一帧**是谁拖慢的"：
+`g_perf_loop_ms_max` 变大时，慢的那一帧与当前槽的 max 可能根本不在同一帧
+（max 是跨帧最大值，而慢帧是某一帧的偶发）。R10-10 补的就是这一层归因。
+
+### 12.1 归并模型（13 槽 → 7 类）
+
+| 类 | 成员槽 |
+|---|---|
+| `INPUT` | `TOUCH` |
+| `RENDER` | `RENDER` |
+| `STORAGE` | `DB`（`user_store_poll`，R10-10 新增打点） |
+| `IMG` | `IMG` + `IMG_MK` |
+| `LINK` | `UART` + `SPI` + `BT` |
+| `AUDIO` | `WAV` + `REC` |
+| `OTHER` | `RNG` + `QSPI_PROV` + `PWM`，以及未归类的直调（兜底） |
+
+### 12.2 诊断量（全部 `.bss_sram2`，不挤 DTCM heap0）
+
+```c
+#define FRAME_CAT_N  7u
+#define FRAME_HIST_N 6u
+extern volatile uint32_t g_perf_frame_slot_cyc[PERF_SVC_N];   /* 帧内各槽累计（归并前原始）*/
+extern volatile uint32_t g_frame_break_us[FRAME_CAT_N];       /* 最近一帧各类忙时 us */
+extern volatile uint32_t g_frame_break_max_us[FRAME_CAT_N];   /* 单帧各类最大 us */
+extern volatile uint32_t g_frame_slow_sum_us[FRAME_CAT_N];    /* 慢帧(>16ms)各类累计 us */
+extern volatile uint32_t g_frame_slow_worst_us[FRAME_CAT_N];  /* 最慢一帧的 7 类拆解 us */
+extern volatile uint32_t g_frame_slow_dom[FRAME_CAT_N];       /* 慢帧中各类"当最大头"次数 */
+extern volatile uint32_t g_frame_hist[FRAME_HIST_N];          /* 帧间隔直方图 */
+extern volatile uint32_t g_frame_last_busy_us;                /* 最近帧忙时 us */
+extern volatile uint32_t g_frame_busy_max_us;                 /* 单帧忙时最大 us */
+extern volatile uint32_t g_frame_slow_cnt;                    /* 慢帧数（帧间隔 > 16 ms）*/
+extern volatile uint32_t g_frame_slow_worst_ms;               /* 最慢一帧帧间隔 ms */
+extern volatile uint32_t g_frame_slow_worst_busy_us;          /* 最慢一帧忙时 us */
+extern volatile uint32_t g_frame_slow_worst_dom;              /* 最慢一帧"最大头"类 */
+extern volatile uint32_t g_frame_break_valid;                 /* 上一帧拆解是否有效 */
+```
+
+**直方图分桶边界与"慢帧"判据严格对齐**（这一条是被 E3 自检逼出来的）：
+
+| 桶 | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| 区间 | < 12 ms | 12–15 ms | == 16 ms（目标节拍）| 17–24 ms | 25–40 ms | ≥ 41 ms |
+
+于是得到一条**硬约束**：`g_frame_slow_cnt == hist[3] + hist[4] + hist[5]`。
+最初的分桶是"<8 / 8-11 / 12-15 / 16-19 / 20-31 / ≥32"，与慢帧判据 `> 16 ms`
+不对齐 ⇒ 空载 16 ms 节拍全部落进"16-19"桶，`slow_cnt=0` 而桶合计 1323，
+`tools/r10_frame_break_check.py` 的 E3 直接判 FAIL。这不是脚本写错，是**固件口径不自洽**，
+按"用数据说话"改正分桶，而不是放宽脚本。
+
+### 12.3 时序（为什么归因放在"下一拍顶部"）
+
+`g_perf_frame_slot_cyc` 在一帧内由 `PERF_T1` 累加，帧尾算归类并置 `g_frame_break_valid=1`；
+**下一拍顶部**才用它 + 这一拍的 `ms`（= 刚结束那一帧的帧间隔）判慢帧、归因、填直方图，
+判完立刻清空槽计数供本帧重新累加。这样"慢帧"与"这一帧的拆解"是同一帧的数据，
+不会出现"max 来自第 100 帧、拆解却是第 1376 帧"的错配。
+
+### 12.4 验收脚本
+
+`tools/r10_frame_break_check.py`（E0–E6）：有效位、归并守恒（7 类 ≤ 忙时）、
+慢帧与直方图一致（§12.2 硬约束）、归因成对（每慢帧恰有一个最大头）、
+最慢帧拆解合理、无 ≥41 ms 超长帧。场景：`idle` / `music` / `gallery`。
+

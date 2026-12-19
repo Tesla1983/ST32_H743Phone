@@ -124,11 +124,11 @@ volatile uint32_t g_tick_ms_over20 = 0;       /* 单拍 > 20 ms 的拍数（正�
  * g_perf_loop_ms_max：一拍顶部到进入末尾 delay_ms 之前的忙时（不含补足等待）。
  * 放普通 .bss（❌ 不要放 .bss_img：NOLOAD 区暖复位不清零）。
  * 清零：写 g_perf_reset=1 → 下一拍清空全部并自清 0；g_perf_enable=0 关闭统计。 */
-#define PERF_SVC_N 12
+#define PERF_SVC_N 13
 enum {
     PERF_SVC_TOUCH = 0, PERF_SVC_UART, PERF_SVC_RNG, PERF_SVC_SPI, PERF_SVC_BT,
     PERF_SVC_RENDER, PERF_SVC_WAV, PERF_SVC_REC, PERF_SVC_IMG, PERF_SVC_IMG_MK,
-    PERF_SVC_QSPI_PROV, PERF_SVC_PWM
+    PERF_SVC_QSPI_PROV, PERF_SVC_PWM, PERF_SVC_DB
 };
 volatile uint32_t g_perf_svc_cyc_max[PERF_SVC_N];   /* 该槽单次最长（DWT 周期） */
 volatile uint32_t g_perf_svc_ms_max[PERF_SVC_N];    /* 同上毫秒值（仅刷新 max 时换算） */
@@ -140,6 +140,63 @@ volatile uint32_t g_perf_loop_over16  = 0;          /* 拍内忙时 > 16 ms 的�
 volatile uint32_t g_perf_enable       = 1;          /* 1=统计（默认）；0=关闭统计（对比开销） */
 volatile uint32_t g_perf_reset        = 0;          /* 写 1 → 下一拍清空全部并自清 0 */
 
+/* ===================== R10-10 UI 帧耗时细分（SRAM2）=====================
+ * 每拍把 13 个服务槽归并为 7 类；帧尾算各分类忙时（未归类的记 OTHER）。
+ * 下一拍顶部用“刚结束那一帧的帧间隔 ms”判断慢帧（>16 ms），慢帧按最大
+ * 耗时类归因并累计；直方图统计帧间隔分布。全部放 .bss_sram2：
+ * DTCM heap0 余量已很紧（见 docs/SIZE_BUDGET.md）。 */
+#define FRAME_CAT_N     7u
+#define FRAME_HIST_N    6u
+enum {
+    FRAME_CAT_INPUT = 0, FRAME_CAT_RENDER, FRAME_CAT_STORAGE, FRAME_CAT_IMG,
+    FRAME_CAT_LINK, FRAME_CAT_AUDIO, FRAME_CAT_OTHER
+};
+#define FRAME_DIAG_ATTR __attribute__((used, section(".bss_sram2"), aligned(8)))
+FRAME_DIAG_ATTR volatile uint32_t g_perf_frame_slot_cyc[PERF_SVC_N];
+FRAME_DIAG_ATTR volatile uint32_t g_frame_break_us[FRAME_CAT_N];       /* 最近一帧各类忙时 us */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_break_max_us[FRAME_CAT_N];   /* 单帧各类最大 us */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_slow_sum_us[FRAME_CAT_N];    /* 慢帧(>16ms)各类累计 us */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_slow_worst_us[FRAME_CAT_N];  /* 最慢一帧拆解 us */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_slow_dom[FRAME_CAT_N];       /* 慢帧中各类为最大头的次数 */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_hist[FRAME_HIST_N];          /* 帧间隔直方图 */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_last_busy_us;                /* 最近帧忙时 us */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_busy_max_us;                 /* 单帧忙时最大 us */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_slow_cnt;                    /* 慢帧数(帧间隔>16ms) */
+FRAME_DIAG_ATTR volatile uint32_t g_frame_slow_worst_ms;
+FRAME_DIAG_ATTR volatile uint32_t g_frame_slow_worst_busy_us;
+FRAME_DIAG_ATTR volatile uint32_t g_frame_slow_worst_dom;
+FRAME_DIAG_ATTR volatile uint32_t g_frame_break_valid;                 /* 上一帧拆解是否有效 */
+
+/* 槽位 → 分类（顺序与 PERF_SVC_* 一致） */
+static const uint8_t s_perf_slot_cat[PERF_SVC_N] = {
+    (uint8_t)FRAME_CAT_INPUT,   /* TOUCH */
+    (uint8_t)FRAME_CAT_LINK,    /* UART */
+    (uint8_t)FRAME_CAT_OTHER,   /* RNG */
+    (uint8_t)FRAME_CAT_LINK,    /* SPI */
+    (uint8_t)FRAME_CAT_LINK,    /* BT */
+    (uint8_t)FRAME_CAT_RENDER,  /* RENDER */
+    (uint8_t)FRAME_CAT_AUDIO,   /* WAV */
+    (uint8_t)FRAME_CAT_AUDIO,   /* REC */
+    (uint8_t)FRAME_CAT_IMG,     /* IMG */
+    (uint8_t)FRAME_CAT_IMG,     /* IMG_MK */
+    (uint8_t)FRAME_CAT_OTHER,   /* QSPI_PROV */
+    (uint8_t)FRAME_CAT_OTHER,   /* PWM */
+    (uint8_t)FRAME_CAT_STORAGE  /* DB: user_store_poll */
+};
+
+/* 帧间隔直方图分桶，桶边界与"慢帧"判据对齐（慢帧 = 帧间隔 > 16 ms）：
+ *   0=<12 / 1=12-15 / 2==16（目标节拍，正常）/ 3=17-24 / 4=25-40 / 5=≥41
+ * 这样"慢帧数 g_frame_slow_cnt"必须恒等于桶 3+4+5 之和，成为一条可自检的硬约束。 */
+static uint32_t frame_hist_idx(uint32_t ms)
+{
+    if (ms < 12u) { return 0u; }
+    if (ms < 16u) { return 1u; }
+    if (ms <= 16u) { return 2u; }
+    if (ms <= 24u) { return 3u; }
+    if (ms <= 40u) { return 4u; }
+    return 5u;
+}
+
 #define PERF_T0()   uint32_t _perf_t0 = DWT->CYCCNT
 #define PERF_T1(slot) do { \
     if (g_perf_enable != 0u) { \
@@ -150,6 +207,7 @@ volatile uint32_t g_perf_reset        = 0;          /* 写 1 → 下一拍清空
         } \
         g_perf_svc_calls[(slot)]++; \
         if (_pc > s_perf_over2_cyc) { g_perf_svc_over2ms[(slot)]++; } \
+        g_perf_frame_slot_cyc[(slot)] += _pc; \
     } \
 } while (0)
 /* P1-1 分片化并发留证：图库导入（g_img_busy=1）期间主循环/渲染仍在推进的拍数。
@@ -948,8 +1006,9 @@ int main(void)
     uint32_t spent_ms;
     uint32_t rest_ms;
 
-    /* 打点换算常量（S1）：每 ms 周期数、2 ms / 16 ms 阈值（单位：DWT 周期） */
+    /* 打点换算常量（S1）：每 ms / 每 us 周期数、2 ms / 16 ms 阈值（单位：DWT 周期） */
     const uint32_t s_perf_cyc_per_ms = g_dwt_hz / 1000u;
+    const uint32_t s_perf_cyc_per_us = g_dwt_hz / 1000000u;
     const uint32_t s_perf_over2_cyc  = s_perf_cyc_per_ms * 2u;
     const uint32_t s_perf_over16_cyc = s_perf_cyc_per_ms * 16u;
 
@@ -981,12 +1040,71 @@ int main(void)
             g_perf_loop_cyc_max = 0u;
             g_perf_loop_ms_max  = 0u;
             g_perf_loop_over16  = 0u;
+            for (uint32_t i = 0; i < (uint32_t)FRAME_CAT_N; ++i)
+            {
+                g_frame_break_us[i] = 0u;
+                g_frame_break_max_us[i] = 0u;
+                g_frame_slow_sum_us[i] = 0u;
+                g_frame_slow_worst_us[i] = 0u;
+                g_frame_slow_dom[i] = 0u;
+            }
+            for (uint32_t i = 0; i < (uint32_t)FRAME_HIST_N; ++i) { g_frame_hist[i] = 0u; }
+            for (uint32_t i = 0; i < (uint32_t)PERF_SVC_N; ++i) { g_perf_frame_slot_cyc[i] = 0u; }
+            g_frame_last_busy_us = 0u;
+            g_frame_busy_max_us = 0u;
+            g_frame_slow_cnt = 0u;
+            g_frame_slow_worst_ms = 0u;
+            g_frame_slow_worst_busy_us = 0u;
+            g_frame_slow_worst_dom = 0u;
+            g_frame_break_valid = 0u;
+        }
+
+        /* ---- R10-10：上一帧慢帧归因 + 帧间隔直方图 ----
+         * 此刻 g_frame_break_us / g_perf_frame_slot_cyc 还是上一帧的产物（本拍尚未跑
+         * 任何 PERF_T1）；ms 正是刚结束那一帧的帧间隔，g_frame_last_busy_us 是它的忙时。
+         * 归因后立刻清零槽计数，供本帧重新累计。 */
+        if (g_perf_enable != 0u)
+        {
+            g_frame_hist[frame_hist_idx(ms)]++;
+            if (g_frame_break_valid != 0u)
+            {
+                uint32_t cat_us[FRAME_CAT_N];
+                uint32_t dom = 0u;
+                for (uint32_t i = 0; i < (uint32_t)FRAME_CAT_N; ++i)
+                {
+                    cat_us[i] = g_frame_break_us[i];
+                    if (cat_us[i] > cat_us[dom]) { dom = i; }
+                }
+                if (ms > FRAME_TARGET_MS)
+                {
+                    g_frame_slow_cnt++;
+                    for (uint32_t i = 0; i < (uint32_t)FRAME_CAT_N; ++i)
+                    {
+                        g_frame_slow_sum_us[i] += cat_us[i];
+                    }
+                    g_frame_slow_dom[dom]++;
+                    if (ms > g_frame_slow_worst_ms)
+                    {
+                        /* 新最慢帧：整帧 7 类一并快照，便于"最慢那一帧到底谁占的" */
+                        for (uint32_t i = 0; i < (uint32_t)FRAME_CAT_N; ++i)
+                        {
+                            g_frame_slow_worst_us[i] = cat_us[i];
+                        }
+                        g_frame_slow_worst_ms      = ms;
+                        g_frame_slow_worst_busy_us = g_frame_last_busy_us;
+                        g_frame_slow_worst_dom     = dom;
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < (uint32_t)PERF_SVC_N; ++i) { g_perf_frame_slot_cyc[i] = 0u; }
+            g_frame_break_valid = 0u;
         }
 
         if (ms == 0u)
         {
             ms = 1u;              /* 至少推进 1ms，避免长按等计时永远不动 */
         }
+
         g_tick_ms = ms;
         if (ms > g_tick_ms_max)
         {
@@ -1085,8 +1203,9 @@ int main(void)
             qspi_write_mode_poll();
         }
 
-        /* P1-D 用户数据验收钩子：只在 SWD 写 g_db_test 非 0 时执行一次，常态 1 次判断。 */
-        user_store_poll();
+        /* P1-D 用户数据验收钩子：只在 SWD 写 g_db_test 非 0 时执行一次，常态 1 次判断。
+         * R10-10：常态化打点（Storage Service 分阶段推进也是每拍一次，耗时计入 STORAGE 类）。 */
+        { PERF_T0(); user_store_poll(); PERF_T1(PERF_SVC_DB); }
 
         /* ESP32 上行链路：把 ISR 收进环形缓冲的字节抽出来组帧、校验、解析。
          * 不碰 QSPI、不碰屏幕，放哪都行；挨着放只是为了让顺序一眼看清。 */
@@ -1358,9 +1477,29 @@ int main(void)
                     g_perf_loop_ms_max  = busy_cyc / s_perf_cyc_per_ms;
                 }
                 if (busy_cyc > s_perf_over16_cyc) { g_perf_loop_over16++; }
+
+                /* ---- R10-10：把本帧 13 个服务槽归并为 7 类，供下一拍顶部归因/直方图 ---- */
+                {
+                    uint32_t cat_cyc[FRAME_CAT_N];
+                    for (uint32_t i = 0; i < (uint32_t)FRAME_CAT_N; ++i) { cat_cyc[i] = 0u; }
+                    for (uint32_t i = 0; i < (uint32_t)PERF_SVC_N; ++i)
+                    {
+                        cat_cyc[s_perf_slot_cat[i]] += g_perf_frame_slot_cyc[i];
+                    }
+                    for (uint32_t i = 0; i < (uint32_t)FRAME_CAT_N; ++i)
+                    {
+                        uint32_t u = cat_cyc[i] / s_perf_cyc_per_us;
+                        g_frame_break_us[i] = u;
+                        if (u > g_frame_break_max_us[i]) { g_frame_break_max_us[i] = u; }
+                    }
+                    g_frame_last_busy_us = busy_cyc / s_perf_cyc_per_us;
+                    if (g_frame_last_busy_us > g_frame_busy_max_us) { g_frame_busy_max_us = g_frame_last_busy_us; }
+                    g_frame_break_valid  = 1u;
+                }
             }
             spent_ms = busy_cyc / s_perf_cyc_per_ms;
         }
+
         rest_ms  = (spent_ms < FRAME_TARGET_MS) ? (FRAME_TARGET_MS - spent_ms) : 1u;
         delay_ms((uint16_t)rest_ms);
 

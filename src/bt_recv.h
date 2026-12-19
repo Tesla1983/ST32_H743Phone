@@ -101,6 +101,15 @@ extern volatile uint32_t g_bt_sess;      /* 开启过的会话数 */
 extern volatile uint32_t g_bt_chunks;    /* 成功写进 TF 的块数 */
 extern volatile uint32_t g_bt_bytes;     /* 写进 TF 的总字节数（= 文件大小）*/
 extern volatile uint32_t g_bt_over_total;/* R10：超出声明总长被丢弃的块/越界次数 */
+/* R10-09：CRC 坏块重试上下文（最近一次坏块 + 统计） */
+extern volatile uint32_t g_bt_bad_seq;   /* 最近坏块序号 */
+extern volatile uint32_t g_bt_bad_len;   /* 最近坏块声明长度 */
+extern volatile uint32_t g_bt_bad_retry; /* 该坏块是第几次连续失败（1=首次） */
+extern volatile uint32_t g_bt_bad_gap_ms;/* 该坏块距上次成功写卡的间隔 ms */
+extern volatile uint32_t g_bt_bad_wait_ms;/* 距上次进度（$!RS/$BD）的间隔 ms */
+extern volatile uint32_t g_bt_retry_max; /* 同一块最大连续重试次数 */
+extern volatile uint32_t g_bt_bad_hist[5];/* 坏块按连续第 1/2/3/4/≥5 次失败分布 */
+extern volatile uint32_t g_bt_jump_last; /* 最近一次一拍多块丢弃时的 jump 数 */
 extern volatile uint32_t g_bt_crc_bad;   /* 收到的坏块数（CRC 不过）*/
 extern volatile uint32_t g_bt_retx;      /* 重取块的次数（>0 = 路上丢过块但被兜住了）*/
 extern volatile uint32_t g_bt_get_n;     /* 发出的 $?BTF,GET 次数 */

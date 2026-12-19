@@ -2494,5 +2494,30 @@
 # 上板：qspi_suspend_probe.py --repeat 3 PASS（SR1.BUSY=0/SR2.SUS=1/XIP 0 失配/
 # Resume 擦除完成）；img_slice_check / jpeg_check / loop_concurrency_check --no-bt 回归见提交说明；
 # check_size_budget.py stm32 PASS；verify_board_image 全量一致。
-b84938eae6b55b8234cfa36939807488c91284fc4abd2fc53e91f7df975bead9  ymgui-h743.bin
-ec4a4ba332f1b0eb057be26d46c0da07b9dd635971edba9820b8205df238ce3c  ymgui-h743.elf
+# 【上一基准（2026-12-19 R10 双槽执行时重排代数/未知终态/恢复等级）】
+# b84938eae6b55b8234cfa36939807488c91284fc4abd2fc53e91f7df975bead9  ymgui-h743.bin
+# ec4a4ba332f1b0eb057be26d46c0da07b9dd635971edba9820b8205df238ce3c  ymgui-h743.elf
+# 【2026-12-19 R10-09 蓝牙 CRC 坏块诊断 + R10-10 UI 帧耗时细分（纯诊断，不改业务路径）】
+# R10-09：uart_link 增 BD 负载 CRC 失败环（8 项 seq/len/want/got/span_ms/tx/tx_us/spi_err）
+#   + 最近块三件套（last_id/last_want_crc/last_got_crc）；bt_recv 增最近坏块上下文
+#   （bad_seq/len/retry/gap_ms/wait_ms）+ retry_max + bad_hist[5]（连续第 1/2/3/4/≥5 次分布）
+#   + jump_last；spi_link 增单笔事务 CS 时序（tx_us_last/max）与 burst 统计
+#   （burst_last/max/polls/sum）。诊断量全放 SRAM2（.bss_sram2），不挤 DTCM heap0。
+# R10-10：13 个服务槽 → 7 类归并（INPUT/RENDER/STORAGE/IMG/LINK/AUDIO/OTHER），
+#   新增 PERF_SVC_DB 把 user_store_poll 纳入打点；新增最近帧拆解/单帧最大/慢帧各类累计/
+#   慢帧最大头次数/最慢帧 7 类快照/帧间隔直方图（全部 .bss_sram2）。
+#   ⚠ 直方图分桶与"慢帧（帧间隔>16ms）"判据严格对齐 ⇒ 桶 3+4+5 之和恒等于 g_frame_slow_cnt。
+# 【验收】r10_bt_crc_diag_check.py 上板 7/7 PASS（--snap 0 不轮询）：57 头帧/57 收齐/7 坏块，
+#   环计数与累计一致、环内容自洽（want≠got 确为真失配）、重试上界与分布成对；
+#   坏块归因 seq=44/len=2048/第 1 次/gap 112ms/span 64ms/tx 31 ⇒ 坏块集中且一次重传即成功；
+#   D6 实测 228 µs vs 理论 328 µs（64 B @1.562 MHz）⇒ 单笔事务无拖长。
+#   r10_frame_break_check.py 三场景 7/7 PASS：idle 零慢帧；music 14 慢帧全部归因 STORAGE
+#   （累计 323 ms，与 R10-07 f_sync 长尾一致）；gallery 17 慢帧全部归因 IMG
+#   （累计 807 ms，与 §9 导入切片一致）。
+#   回归：宿主 ci_check_host.sh 13/13 两遍逐字节同；check_lang_keys PASS；
+#   check_size_budget stm32 PASS；verify_board_image 抽样 5 段 8192 B 全一致。
+# 【尺寸】text 1,711,876 → 1,713,004（+1,128 B）；data 4,604；bss +688 B；
+#   FLASH 1,734,792 → 1,736,320 B（82.79%）；SRAM2 104,840 → 105,472 B（80.47%）；
+#   DTCM heap0 37,176 → 37,112 B（门槛 36,864，余 248 B）。
+aef6acfb54d95bd975af26b2c2480489fe1da93be914af11f03319416f583bcf  ymgui-h743.bin
+5f42d2b34e55a702b451a7c4a9e7ebd23ec4d93ba0328751cc6ceea96e5d4dce  ymgui-h743.elf

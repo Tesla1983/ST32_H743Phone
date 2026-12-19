@@ -125,6 +125,14 @@ static void cs_delay(void)
  * 但单轮噪声大、不足以区分 9 与 22（差 104 µs/拍）⇒ 取中间偏保守的 9 µs。 */
 volatile uint32_t g_spi_cs_gap = 1200u;  /* 空转次数；≈ n/133 µs @400 MHz */
 
+/* R10-09：事务时序诊断（CS 拉低→释放，不含 cs_gap）与 burst 统计 */
+__attribute__((used)) volatile uint32_t g_spi_tx_us_last;
+__attribute__((used)) volatile uint32_t g_spi_tx_us_max;
+__attribute__((used)) volatile uint32_t g_spi_burst_last;
+__attribute__((used)) volatile uint32_t g_spi_burst_max;
+__attribute__((used)) volatile uint32_t g_spi_burst_polls;
+__attribute__((used)) volatile uint32_t g_spi_burst_sum;
+
 static void cs_gap(void)
 {
     uint32_t n = g_spi_cs_gap;
@@ -354,6 +362,7 @@ void spi_link_poll(uint32_t now_ms)
      *   8 笔 × 约 0.34 ms(/64) ≈ 2.7 ms，帧期 ~11→14 ms（约 70 FPS），可以接受。 */
     for (uint32_t k = 0; k < budget; k++)
     {
+        uint32_t t_tx;
         /* ---- 组主发缓冲：把命令环前段搬进 [3..]，其余填 0 ---- */
         memset(tx, 0, XFER);
         avail = (s_cmd_head - s_cmd_tail) & CMD_RING_MASK;
@@ -371,12 +380,18 @@ void spi_link_poll(uint32_t now_ms)
         }
 
         /* ---- 一次全双工事务 ---- */
+        t_tx = DWT->CYCCNT;
         HAL_GPIO_WritePin(SPI_CS_PORT, SPI_CS_PIN, GPIO_PIN_RESET);
         cs_delay();
         rc = (HAL_SPI_TransmitReceive(&s_hspi, tx, rx, XFER, 200u) == HAL_OK) ? 0 : -1;
         cs_delay();
         HAL_GPIO_WritePin(SPI_CS_PORT, SPI_CS_PIN, GPIO_PIN_SET);
         cs_gap();               /* ⚠ 不能退回 tiny_delay：从机要认出 CS 上升沿，见 cs_gap 注释 */
+        {
+            uint32_t tx_us = (uint32_t)(DWT->CYCCNT - t_tx) / (SystemCoreClock / 1000000u);
+            g_spi_tx_us_last = tx_us;
+            if (tx_us > g_spi_tx_us_max) { g_spi_tx_us_max = tx_us; }
+        }
 
         g_spi_tx_n++;
         if (rc != 0)
@@ -386,6 +401,10 @@ void spi_link_poll(uint32_t now_ms)
             if (g_spi_err == 0u)
                 g_spi_err_code = (int)s_hspi.ErrorCode;
             g_spi_err++;
+            g_spi_burst_last = k + 1u;
+            if (g_spi_burst_last > g_spi_burst_max) { g_spi_burst_max = g_spi_burst_last; }
+            g_spi_burst_sum += g_spi_burst_last;
+            g_spi_burst_polls++;
             spi_link_note_miss(now_ms);
             return;                 /* ⚠ 出错立刻收手：连跑会把一个超时放大成 N 个 */
         }
@@ -433,7 +452,13 @@ void spi_link_poll(uint32_t now_ms)
             if (dlen > 0u)
                 more = 1;           /* 刚收到数据 ⇒ 队列里多半还有，继续追 */
             if (!more)
+            {
+                g_spi_burst_last = k + 1u;
+                if (g_spi_burst_last > g_spi_burst_max) { g_spi_burst_max = g_spi_burst_last; }
+                g_spi_burst_sum += g_spi_burst_last;
+                g_spi_burst_polls++;
                 break;
+            }
         }
     }
 }

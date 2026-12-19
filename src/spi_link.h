@@ -89,6 +89,13 @@ extern volatile int      g_spi_err_code;
  * 运行期可写：SWD 写个 1 就能在不重烧固件的前提下回退。 */
 extern volatile uint32_t g_spi_burst;
 extern volatile uint32_t g_spi_cs_gap;   /* 连续事务之间 CS 高电平的空转次数（≈ n/133 µs）。 */
+/* R10-09：事务时序诊断（CS 拉低→释放，含 cs_delay/传输/保持；不含 cs_gap）与 burst 统计 */
+extern volatile uint32_t g_spi_tx_us_last;
+extern volatile uint32_t g_spi_tx_us_max;
+extern volatile uint32_t g_spi_burst_last;
+extern volatile uint32_t g_spi_burst_max;
+extern volatile uint32_t g_spi_burst_polls;
+extern volatile uint32_t g_spi_burst_sum;
 
 /* ---- 链路健康 / 降级（v1.3，2026-12-18）----
  * 从机 status bit1 恒 1 = "从机固件在线"；主机连续 SPI_LINK_TIMEOUT_MS 没见到

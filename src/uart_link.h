@@ -244,6 +244,22 @@ extern volatile uint32_t g_cmd_bd_done;
  *   但分不清坏的是刚到的这一块还是十块以前那一块 —— 而重传要的正是"这一块坏没坏"。 */
 extern volatile int      g_cmd_bd_last_ok;
 
+/* ---- R10-09 坏块诊断（BD 负载 CRC 校验失败时写入环，SRAM2；SWD 读取）----
+ * 环按 g_bd_bad_total % BD_BAD_RING 写入；total 是累计坏块数（单调递增）。 */
+#define BD_BAD_RING 8u
+extern volatile uint32_t g_bd_bad_total;                  /* 累计坏块（含环回绕） */
+extern volatile uint32_t g_bd_bad_ring_seq[BD_BAD_RING];  /* 坏块序号（BD id） */
+extern volatile uint32_t g_bd_bad_ring_len[BD_BAD_RING];  /* 声明负载长度 */
+extern volatile uint32_t g_bd_bad_ring_want[BD_BAD_RING]; /* 头帧给的期望 CRC16 */
+extern volatile uint32_t g_bd_bad_ring_got[BD_BAD_RING];  /* 实收负载算得 CRC16 */
+extern volatile uint32_t g_bd_bad_ring_span_ms[BD_BAD_RING]; /* 头帧→收齐耗时 ms */
+extern volatile uint32_t g_bd_bad_ring_tx[BD_BAD_RING];   /* 该块期间 SPI 事务数 */
+extern volatile uint32_t g_bd_bad_ring_txus[BD_BAD_RING]; /* 检测时单笔事务最长 us */
+extern volatile uint32_t g_bd_bad_ring_err[BD_BAD_RING];  /* 检测时 g_spi_err 累计 */
+extern volatile uint32_t g_cmd_bd_last_id;                /* 最近收齐块的 id */
+extern volatile uint32_t g_cmd_bd_last_want_crc;          /* 最近收齐块期望 CRC16 */
+extern volatile uint32_t g_cmd_bd_last_got_crc;           /* 最近收齐块实算 CRC16 */
+
 /* ---- 蓝牙文件接收（P3/P4，2026-10-10）----
  * 对端（ESP32）在文件会话里推的状态帧 `$BT,<state>,<name>,<size>,<recv>`，
  * 与命令响应 `$!RS,BTF,<rc>`。解析层只负责"把字段收下来"，动作全在 src/bt_recv.c。

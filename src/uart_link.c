@@ -176,6 +176,22 @@ volatile uint32_t g_cmd_dup_req      = 0;
 volatile uint32_t g_cmd_bd_done;
 volatile int      g_cmd_bd_last_ok;
 
+/* ---- R10-09 坏块诊断（BD 负载 CRC 失败环；SRAM2 不占 DTCM）---- */
+#define BD_BAD_RING 8u
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bd_bad_ring_seq[BD_BAD_RING];
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bd_bad_ring_len[BD_BAD_RING];
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bd_bad_ring_want[BD_BAD_RING];
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bd_bad_ring_got[BD_BAD_RING];
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bd_bad_ring_span_ms[BD_BAD_RING];
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bd_bad_ring_tx[BD_BAD_RING];
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bd_bad_ring_txus[BD_BAD_RING];
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bd_bad_ring_err[BD_BAD_RING];
+__attribute__((used)) volatile uint32_t g_bd_bad_total;
+__attribute__((used)) volatile uint32_t g_cmd_bd_last_id;
+__attribute__((used)) volatile uint32_t g_cmd_bd_last_want_crc;
+__attribute__((used)) volatile uint32_t g_cmd_bd_last_got_crc;
+static uint32_t s_bin_tx0;                 /* 头帧解析时的 g_spi_tx_n 快照 */
+
 /* ---- 蓝牙文件接收（P3/P4，2026-10-10）----
  * 解析层只负责把字段收下来；动作（拉块、写 TF、导入图库）在 src/bt_recv.c。 */
 volatile int      g_net_btf_state;
@@ -824,6 +840,7 @@ static int parse_frame(const uint8_t* line, uint32_t len)
         g_cmd_bd_id = s_bin_id;
         s_bin_crc  = (uint16_t)crc;
         s_bin_t0   = s_now_ms;
+        s_bin_tx0  = (uint32_t)g_spi_tx_n;   /* R10-09：本块起始事务数 */
         return 0;
     }
 
@@ -1366,8 +1383,23 @@ static void feed_byte(uint8_t c)
              * "done 变了 + last_ok" 判这一块能不能写卡。g_cmd_bd_crc_bad 是累计
              * 计数，分不清坏的是哪一块，不能拿它当判据。 */
             g_cmd_bd_last_ok = (cc == s_bin_crc) ? 1 : 0;
+            g_cmd_bd_last_id       = s_bin_id;
+            g_cmd_bd_last_want_crc = (uint32_t)s_bin_crc;
+            g_cmd_bd_last_got_crc  = (uint32_t)cc;
             if (cc != s_bin_crc)
+            {
+                uint32_t k = g_bd_bad_total % BD_BAD_RING;
+                g_bd_bad_ring_seq[k]     = s_bin_id;
+                g_bd_bad_ring_len[k]     = s_bin_need;
+                g_bd_bad_ring_want[k]    = (uint32_t)s_bin_crc;
+                g_bd_bad_ring_got[k]     = (uint32_t)cc;
+                g_bd_bad_ring_span_ms[k] = (s_now_ms >= s_bin_t0) ? (s_now_ms - s_bin_t0) : 0u;
+                g_bd_bad_ring_tx[k]      = (uint32_t)g_spi_tx_n - s_bin_tx0;
+                g_bd_bad_ring_txus[k]    = g_spi_tx_us_max;
+                g_bd_bad_ring_err[k]     = g_spi_err;
+                g_bd_bad_total++;
                 g_cmd_bd_crc_bad++;
+            }
             s_bin_need     = 0u;
             g_cmd_bd_done++;          /* 置在最后：上层看到它涨时，上面这些都已就绪 */
         }

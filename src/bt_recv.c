@@ -114,6 +114,15 @@ volatile uint32_t g_bt_sess;
 volatile uint32_t g_bt_chunks;
 volatile uint32_t g_bt_bytes;
 volatile uint32_t g_bt_over_total;  /* R10：已收满总长后仍收到/越界的块次数（丢弃不写） */
+/* R10-09 坏块重试上下文（最近一次 CRC 坏块；SRAM2 不占 DTCM） */
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bt_bad_seq;
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bt_bad_len;
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bt_bad_retry;
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bt_bad_gap_ms;
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bt_bad_wait_ms;
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bt_retry_max;
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bt_bad_hist[5];
+__attribute__((used, section(".bss_sram2"), aligned(8))) volatile uint32_t g_bt_jump_last;
 volatile uint32_t g_bt_crc_bad;
 volatile uint32_t g_bt_retx;
 volatile uint32_t g_bt_get_n;
@@ -346,6 +355,7 @@ static void reset_session(void)
     s_bt_base   = g_net_bt_pkts;
     s_t0        = s_now;
     s_next_get  = s_now;
+    s_last_rx   = s_now;        /* R10-09：首块坏时 gap 从会话开始算 */
 }
 
 static void fail(uint32_t stage)
@@ -644,6 +654,7 @@ void bt_recv_poll(uint32_t now_ms)
             /* 一拍之内过了不止一块 ⇒ 中间那块已被后一块覆盖、拿不回来了。
              * 这一块也不收（收了字节流就断了），重取当前序号。 */
             g_bt_retx++;
+            g_bt_jump_last = jump;
             s_retry++;
             s_need_get = 1u;
             s_next_get = now_ms + GET_GAP_MS;
@@ -652,6 +663,13 @@ void bt_recv_poll(uint32_t now_ms)
         {
             g_bt_crc_bad++;
             s_retry++;
+            if (s_retry > g_bt_retry_max) { g_bt_retry_max = s_retry; }
+            g_bt_bad_seq     = s_seq;
+            g_bt_bad_len     = (len != 0u) ? len : g_cmd_bd_want;
+            g_bt_bad_retry   = s_retry;
+            g_bt_bad_gap_ms  = now_ms - s_last_rx;
+            g_bt_bad_wait_ms = now_ms - s_t0;
+            if (s_retry <= 5u) { g_bt_bad_hist[s_retry - 1u]++; }
             s_need_get = 1u;
             s_next_get = now_ms + GET_GAP_MS;
         }
