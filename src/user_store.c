@@ -211,7 +211,7 @@ static uint32_t us_crc32(const char* p, uint32_t n)
 static uint32_t us_make_hdr(char* out, uint32_t cap, const char* name,
                             uint32_t gen, uint32_t crc, uint32_t len)
 {
-    int n = snprintf(out, (size_t)cap, "%s,2,%lu,%08lX,%lu\n",
+    int n = snprintf(out, (size_t)cap, "%s,3,%lu,%08lX,%lu\n",
                      name, (unsigned long)gen, (unsigned long)crc, (unsigned long)len);
     if ((n <= 0) || ((uint32_t)n >= cap)) { return 0u; }
     return (uint32_t)n;
@@ -253,7 +253,7 @@ static int us_parse_hdr(const char* p, uint32_t n, const char* name,
         *bodylen = 0u;
         return 1;
     }
-    if (p[i] != '2') { return 0; }
+    if ((p[i] != '2') && (p[i] != '3')) { return 0; }
     i++;
     if (p[i++] != ',') { return 0; }
 
@@ -329,7 +329,9 @@ static int us_inj_io_path(const char* path)
     uint32_t n, bit;
     if (g_db_inj_io != 0u) { return 1; }
     n = us_slen(path);
-    if ((n >= 4u) && (strcmp(path + n - 4u, ".BAK") == 0)) { bit = 4u; }
+    if ((n >= 3u) && (strcmp(path + n - 3u, ".D0") == 0)) { bit = 1u; }
+    else if ((n >= 3u) && (strcmp(path + n - 3u, ".D1") == 0)) { bit = 2u; }
+    else if ((n >= 4u) && (strcmp(path + n - 4u, ".BAK") == 0)) { bit = 4u; }
     else if ((n >= 4u) && (strcmp(path + n - 4u, ".TMP") == 0)) { bit = 2u; }
     else { bit = 1u; }
     return (g_db_inj_io_mask & bit) != 0u ? 1 : 0;
@@ -401,7 +403,109 @@ static int us_probe(const char* path, const char* name, uint32_t* out_gen)
     return US_ST_OK;
 }
 
-/* ---- 启动/加载前恢复：正式 / .TMP / .BAK 三选一 ---- */
+/* ===================== R9-06 v3 双槽日志格式 =====================
+ * 逻辑路径 .../NAME.TXT 对应两个物理槽 .../NAME.TXT.D0 / .D1。
+ * 新记录 gen = 旧 gen + 1，写入槽 (gen & 1)；另一槽保存上一有效版本。
+ * 写入不再 rename/unlink：目标槽写完 -> f_sync -> f_close -> 回读校验即提交。
+ * 断电/写坏时目标槽 CRC/长度非法，加载自动选另一槽的有效最高代数。 */
+static int us_slot_path(const char* path, uint32_t slot, char* out, uint32_t cap)
+{
+    return us_derived(path, ((slot & 1u) != 0u) ? ".D1" : ".D0", out, cap);
+}
+
+/* 删除某逻辑路径的全部存储变体：v3 双槽 + legacy 正式/TMP/BAK（测试清理用）。 */
+static void us_remove_all_variants(const char* path)
+{
+    char t[64];
+    (void)us_unlink_if_exists(path);
+    if (us_slot_path(path, 0u, t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
+    if (us_slot_path(path, 1u, t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
+    if (us_derived(path, ".TMP", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
+    if (us_derived(path, ".BAK", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
+}
+
+/* 读取一个 v3/v2 槽：校验头/长度/CRC 后把正文写到 dst（capBuf 含 NUL）。 */
+static int us_read_slot(const char* spath, const char* name, char* dst, uint32_t capBuf,
+                        uint32_t* out_len, uint32_t* out_gen)
+{
+    FIL f;
+    FSIZE_t sz;
+    FRESULT fr;
+    char hdr[US_HDR_MAX];
+    uint32_t hlen = 0u, gen = 0u, crc = 0u, blen = 0u;
+    int legacy = 0, rc;
+    UINT br = 0;
+
+    if (us_inj_io_path(spath) != 0) { return US_ST_IOERR; }
+    if (fatfs_ensure_mounted() != 0) { return US_ST_IOERR; }
+    fr = f_open(&f, spath, FA_READ);
+    if ((fr == FR_NO_FILE) || (fr == FR_NO_PATH)) { return US_ST_NF; }
+    if (fr != FR_OK) { return US_ST_IOERR; }
+    sz = f_size(&f);
+    if (sz == 0) { (void)f_close(&f); return US_ST_CORRUPT; }
+
+    rc = us_read_hdr(&f, name, hdr, &hlen, &legacy, &gen, &crc, &blen);
+    if (rc == -1) { (void)f_close(&f); return US_ST_IOERR; }
+    if (rc < 0)   { (void)f_close(&f); return US_ST_CORRUPT; }
+    if (legacy != 0) { (void)f_close(&f); return US_ST_CORRUPT; }  /* 槽不接受无 CRC 的 v1 */
+    if (((uint64_t)hlen + (uint64_t)blen) != (uint64_t)sz) { (void)f_close(&f); return US_ST_CORRUPT; }
+    if (blen >= capBuf) { (void)f_close(&f); return US_ST_CORRUPT; }
+    if (blen > 0u)
+    {
+        fr = f_read(&f, dst, (UINT)blen, &br);
+        if ((fr != FR_OK) || (br != (UINT)blen)) { (void)f_close(&f); return US_ST_IOERR; }
+    }
+    (void)f_close(&f);
+    dst[blen] = 0;
+    if (us_crc32(dst, blen) != crc) { return US_ST_CORRUPT; }
+    *out_len = blen;
+    *out_gen = gen;
+    return US_ST_OK;
+}
+
+/* 两槽中选择 gen 最高且校验通过的正文到 s_buf。
+ * 任一槽 I/O 失败 -> IOERR（未知状态不得被忽略）；
+ * 两槽都不存在 -> NF（交给 legacy v1/v2 回退）；
+ * 槽存在但都无效 -> CORRUPT。 */
+static int us_load_slots(const char* path, const char* name, uint32_t maxlen,
+                         uint32_t* out_len, uint32_t* out_gen)
+{
+    char sp0[64], sp1[64];
+    uint32_t l0 = 0u, g0 = 0u, l1 = 0u, g1 = 0u;
+    int st0, st1, best = -1;
+
+    s_buf[0] = 0;
+    if ((us_slot_path(path, 0u, sp0, sizeof(sp0)) != 0) ||
+        (us_slot_path(path, 1u, sp1, sizeof(sp1)) != 0)) { return US_ST_IOERR; }
+
+    st0 = us_read_slot(sp0, name, s_buf, US_BUF_MAX, &l0, &g0);
+    if ((st0 == US_ST_OK) && (l0 > maxlen)) { st0 = US_ST_CORRUPT; }
+    st1 = us_read_slot(sp1, name, s_buf2, US_BUF_MAX, &l1, &g1);
+    if ((st1 == US_ST_OK) && (l1 > maxlen)) { st1 = US_ST_CORRUPT; }
+
+    if ((st0 == US_ST_IOERR) || (st1 == US_ST_IOERR)) { return US_ST_IOERR; }
+
+    if (st0 == US_ST_OK) { best = 0; }
+    if ((st1 == US_ST_OK) && ((best < 0) || (g1 > g0))) { best = 1; }
+
+    if (best == 0)
+    {
+        *out_len = l0;
+        *out_gen = g0;
+        return US_ST_OK;
+    }
+    if (best == 1)
+    {
+        memcpy(s_buf, s_buf2, l1 + 1u);
+        *out_len = l1;
+        *out_gen = g1;
+        return US_ST_OK;
+    }
+    if ((st0 == US_ST_NF) && (st1 == US_ST_NF)) { return US_ST_NF; }
+    return US_ST_CORRUPT;
+}
+
+/* ---- 启动/加载前恢复：正式 / .TMP / .BAK 三选一（仅 legacy v1/v2 使用）---- */
 static int us_recover(const char* path, const char* name)
 {
     char c[3][64];
@@ -497,9 +601,9 @@ static int us_recover(const char* path, const char* name)
     return US_ST_OK;
 }
 
-/* 读出正文到 s_buf（恢复 → 解析 → 校验）。返回 US_ST_*；OK 时给出正文长度/代数。 */
-static int us_load(const char* path, const char* name, uint32_t maxlen,
-                   uint32_t* out_len, uint32_t* out_gen)
+/* legacy v1/v2 读出正文到 s_buf（恢复 → 解析 → 校验）。 */
+static int us_load_legacy(const char* path, const char* name, uint32_t maxlen,
+                          uint32_t* out_len, uint32_t* out_gen)
 {
     int st;
     FIL f;
@@ -565,6 +669,24 @@ static int us_load(const char* path, const char* name, uint32_t maxlen,
     return US_ST_OK;
 }
 
+/* 统一加载：优先 v3 双槽；仅当两槽都不存在/都无效时回退 legacy v1/v2。 */
+static int us_load(const char* path, const char* name, uint32_t maxlen,
+                   uint32_t* out_len, uint32_t* out_gen)
+{
+    int st = us_load_slots(path, name, maxlen, out_len, out_gen);
+    int ls;
+    if (st == US_ST_OK) { g_db_status = US_ST_OK; return US_ST_OK; }
+    if (st == US_ST_IOERR) { g_db_status = US_ST_IOERR; return US_ST_IOERR; }
+    ls = us_load_legacy(path, name, maxlen, out_len, out_gen);
+    if ((ls == US_ST_OK) || (ls == US_ST_IOERR)) { return ls; }
+    if (st == US_ST_CORRUPT)
+    {
+        g_db_status = US_ST_CORRUPT;
+        return US_ST_CORRUPT;
+    }
+    return ls;   /* NF（两槽均无文件且 legacy 也无文件）或 legacy 损坏 */
+}
+
 /* 注入点命中判定（一次性）：测试在 stage 1/2/3 留出“刚断电”的文件现场。 */
 static int us_inj_hit(uint32_t stage)
 {
@@ -577,24 +699,25 @@ static int us_inj_hit(uint32_t stage)
     return 0;
 }
 
-/* 事务写：TMP → 校验 → PATH 改名 BAK → TMP 改名 PATH → 校验 → 删 BAK。
- * 返回 0 成功；-1 挂载/目录；-4 写/校验/改名失败。 */
+/* R9-06 v3 事务写：目标槽 = (gen & 1)，写头+正文 → f_sync → f_close → 回读校验。
+ * 不 rename、不删 BAK：旧有效槽始终保留，失败/断电时加载自动回退旧版本。 */
 static int us_write_tx(const char* path, const char* name,
                        const char* body, uint32_t len, uint32_t gen)
 {
-    char tmp[64], bak[64], hdr[US_HDR_MAX];
+    char dst[64], hdr[US_HDR_MAX];
     uint32_t hlen, crc, pg = 0u;
     FIL f;
-    FILINFO fi;
     FRESULT fr, frc;
     UINT bw = 0;
     int st;
-    int moved = 0;
     uint32_t pt0 = us_perf_now();
 
     if (len > (US_BUF_MAX - US_HDR_MAX)) { g_db_rc = (uint32_t)FR_DENIED; return -4; }
-    if ((us_derived(path, ".TMP", tmp, sizeof(tmp)) != 0) ||
-        (us_derived(path, ".BAK", bak, sizeof(bak)) != 0)) { g_db_rc = (uint32_t)FR_INVALID_NAME; return -4; }
+    if (us_slot_path(path, gen & 1u, dst, sizeof(dst)) != 0)
+    {
+        g_db_rc = (uint32_t)FR_INVALID_NAME;
+        return -4;
+    }
 
     crc  = us_crc32(body, len);
     hlen = us_make_hdr(hdr, sizeof(hdr), name, gen, crc, len);
@@ -604,10 +727,16 @@ static int us_write_tx(const char* path, const char* name,
     if (us_ensure_dir() != 0) { g_db_rc = (uint32_t)FR_NO_PATH; return -1; }
     us_perf_stage(0u, pt0); pt0 = us_perf_now();
 
-    fr = f_open(&f, tmp, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE));
+    fr = f_open(&f, dst, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE));
     if (fr != FR_OK) { g_db_rc = (uint32_t)fr; return -4; }
     fr = f_write(&f, hdr, (UINT)hlen, &bw);
     if ((fr == FR_OK) && (bw != (UINT)hlen)) { fr = FR_DENIED; }
+    if (us_inj_hit(1u) != 0)   /* 现场：只写了头（半截槽），正文未写 */
+    {
+        (void)f_close(&f);
+        g_db_rc = (uint32_t)FR_INT_ERR;
+        return -4;
+    }
     if (fr == FR_OK)
     {
         bw = 0;
@@ -619,74 +748,30 @@ static int us_write_tx(const char* path, const char* name,
     if ((fr == FR_OK) && (frc != FR_OK)) { fr = frc; }
     if (fr != FR_OK)
     {
-        (void)f_unlink(tmp);
+        (void)f_unlink(dst);
         g_db_rc = (uint32_t)fr;
         return -4;
     }
-
     us_perf_stage(1u, pt0); pt0 = us_perf_now();
+    if (us_inj_hit(2u) != 0)   /* 现场：新槽已完整落盘，尚未回读校验（有效新版本） */
+    {
+        g_db_rc = (uint32_t)FR_INT_ERR;
+        return -4;
+    }
 
-    /* 回读校验 TMP：头、长度、CRC、代数全部对上才算写完 */
-    st = us_probe(tmp, name, &pg);
+    st = us_probe(dst, name, &pg);
     if ((st != US_ST_OK) || (pg != gen))
     {
-        (void)f_unlink(tmp);
+        (void)f_unlink(dst);
         g_db_rc = (uint32_t)FR_INT_ERR;
         return -4;
     }
     us_perf_stage(2u, pt0); pt0 = us_perf_now();
-    if (us_inj_hit(1u) != 0) { return -4; }   /* 现场：TMP 已写完，旧文件未动 */
-
-    fr = f_stat(path, &fi);
-    if (fr == FR_OK)
-    {
-        if ((f_stat(bak, &fi) == FR_OK) && (us_unlink_if_exists(bak) != 0))
-        {
-            (void)f_unlink(tmp);
-            g_db_rc = (uint32_t)FR_DENIED;
-            return -4;
-        }
-        if (f_rename(path, bak) != FR_OK)
-        {
-            (void)f_unlink(tmp);
-            g_db_rc = (uint32_t)FR_DENIED;
-            return -4;
-        }
-        moved = 1;
-    }
-    else if ((fr != FR_NO_FILE) && (fr != FR_NO_PATH))
-    {
-        (void)f_unlink(tmp);
-        g_db_rc = (uint32_t)fr;
-        return -4;
-    }
-    us_perf_stage(3u, pt0); pt0 = us_perf_now();
-    if (us_inj_hit(2u) != 0) { return -4; }   /* 现场：正式已改名 BAK，TMP 待改名 */
-
-    if (f_rename(tmp, path) != FR_OK)
-    {
-        if (moved != 0)
-        {
-            if (f_rename(bak, path) == FR_OK)
-            {
-                (void)f_unlink(tmp);
-            }
-        }
-        g_db_rc = (uint32_t)FR_DENIED;
-        return -4;
-    }
-    us_perf_stage(4u, pt0); pt0 = us_perf_now();
-    if (us_inj_hit(3u) != 0) { return -4; }   /* 现场：正式已替换，BAK 未删 */
-
-    st = us_probe(path, name, &pg);
-    if ((st != US_ST_OK) || (pg != gen))
+    if (us_inj_hit(3u) != 0)   /* 现场：新版本已校验通过，提交统计前打断 */
     {
         g_db_rc = (uint32_t)FR_INT_ERR;
         return -4;
     }
-    us_perf_stage(5u, pt0); pt0 = us_perf_now();
-    (void)us_unlink_if_exists(bak);
-    us_perf_stage(6u, pt0);
 
     g_db_saves++;
     g_db_bytes = len;
@@ -1234,8 +1319,7 @@ typedef struct
     uint8_t  busy;
     char     path[48];
     char     name[16];
-    char     tmp[64];
-    char     bak[64];
+    char     dst[64];       /* R9-06 v3：本事务目标槽路径 ...TXT.D0/.D1 */
     char     hdr[US_HDR_MAX];
     uint8_t  body[US_BUF_MAX];
     uint32_t len;
@@ -1243,9 +1327,7 @@ typedef struct
     uint32_t hlen;
     uint32_t crc;
     uint8_t  stage;
-    uint8_t  has_orig;
-    uint8_t  moved_bak;
-    uint8_t  removed_bak;
+    uint8_t  target_touched; /* 1=目标槽已打开/写入，失败时必须删除撤销 */
     int      result;
     uint32_t job_id;        /* R9-04：事务编号（UI 查询状态） */
     uint32_t t_enq_ms;      /* R9-07：入队时刻（HAL_GetTick），用于队列等待诊断 */
@@ -1421,15 +1503,12 @@ static void us_svc_fail(UsSvcJob* j, int rc)
     uint32_t fail_stage = (uint32_t)j->stage;
 
     if (s_svc_open != 0u) { (void)f_close(&s_svc_file); s_svc_open = 0u; }
-    (void)us_unlink_if_exists(j->tmp);
-
-    /* 回滚：旧正式在 BAK，且新正式可能已改名/校验失败时，先删坏正式再恢复 BAK。
-     * 若新正式尚未改名（stage<10），正式缺失时直接把 BAK 改回正式。
-     * 回滚失败不重试覆盖，留给下次加载的 us_recover() 按 gen/CRC 恢复。 */
-    if ((j->moved_bak != 0u) && (j->removed_bak == 0u))
+    /* R9-06 v3：失败只撤销本次目标槽；另一槽（上一有效版本）绝不触碰。
+     * 目标槽在打开前失败则 target_touched=0，保持原文件（可能是更旧有效槽）。 */
+    if ((j->target_touched != 0u) && (j->dst[0] != 0))
     {
-        if (fail_stage >= 10u) { (void)us_unlink_if_exists(j->path); }
-        (void)f_rename(j->bak, j->path);
+        (void)us_unlink_if_exists(j->dst);
+        j->target_touched = 0u;
     }
 
     /* 内存缓存是乐观更新，事务失败后必须失效，让下次读取回到磁盘真值。 */
@@ -1525,8 +1604,7 @@ static int us_service_step(void)
     switch (j->stage)
     {
     case 0u:
-        if ((us_derived(j->path, ".TMP", j->tmp, sizeof(j->tmp)) != 0) ||
-            (us_derived(j->path, ".BAK", j->bak, sizeof(j->bak)) != 0)) { us_svc_fail(j, -4); break; }
+        if (us_slot_path(j->path, j->gen & 1u, j->dst, sizeof(j->dst)) != 0) { us_svc_fail(j, -4); break; }
         j->crc = us_crc32((const char*)j->body, j->len);
         j->hlen = us_make_hdr(j->hdr, sizeof(j->hdr), j->name, j->gen, j->crc, j->len);
         if ((j->hlen == 0u) || (j->hlen >= US_HDR_MAX) ||
@@ -1534,9 +1612,10 @@ static int us_service_step(void)
         j->stage = 1u;
         break;
     case 1u:
-        fr = f_open(&s_svc_file, j->tmp, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE));
+        fr = f_open(&s_svc_file, j->dst, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE));
         if (fr != FR_OK) { us_svc_fail(j, -4); break; }
         s_svc_open = 1u;
+        j->target_touched = 1u;
         bw = 0u;
         fr = f_write(&s_svc_file, j->hdr, (UINT)j->hlen, &bw);
         if ((fr != FR_OK) || (bw != (UINT)j->hlen)) { us_svc_fail(j, -4); break; }
@@ -1559,49 +1638,8 @@ static int us_service_step(void)
         j->stage = 5u;
         break;
     case 5u:
-        st = us_probe(j->tmp, j->name, &pg);
+        st = us_probe(j->dst, j->name, &pg);
         if ((st != US_ST_OK) || (pg != j->gen)) { us_svc_fail(j, -4); break; }
-        if (us_inj_hit(1u) == 0u) { j->stage = 6u; }
-        break;
-    case 6u:
-        {
-            FILINFO fi;
-            fr = f_stat(j->path, &fi);
-            if ((fr != FR_OK) && (fr != FR_NO_FILE) && (fr != FR_NO_PATH)) { us_svc_fail(j, -4); break; }
-            j->has_orig = (fr == FR_OK) ? 1u : 0u;
-            j->stage = 7u;
-        }
-        break;
-    case 7u:
-        if (j->has_orig != 0u)
-        {
-            FILINFO fi;
-            fr = f_stat(j->bak, &fi);
-            if (fr == FR_OK)
-            {
-                if (us_unlink_if_exists(j->bak) != 0) { us_svc_fail(j, -4); break; }
-                j->removed_bak = 1u;
-            }
-            else if ((fr != FR_NO_FILE) && (fr != FR_NO_PATH)) { us_svc_fail(j, -4); break; }
-        }
-        j->stage = 8u;
-        break;
-    case 8u:
-        if ((j->has_orig != 0u) && (f_rename(j->path, j->bak) != FR_OK)) { us_svc_fail(j, -4); break; }
-        j->moved_bak = j->has_orig;
-        if (us_inj_hit(2u) == 0u) { j->stage = 9u; }
-        break;
-    case 9u:
-        if (f_rename(j->tmp, j->path) != FR_OK) { us_svc_fail(j, -4); break; }
-        if (us_inj_hit(3u) == 0u) { j->stage = 10u; }
-        break;
-    case 10u:
-        st = us_probe(j->path, j->name, &pg);
-        if ((st != US_ST_OK) || (pg != j->gen)) { us_svc_fail(j, -4); break; }
-        j->stage = 11u;
-        break;
-    case 11u:
-        (void)us_unlink_if_exists(j->bak);
         us_svc_gen_done(j);
         g_db_saves++;
         g_db_bytes = j->len;
@@ -1621,7 +1659,7 @@ static int us_service_step(void)
      * 用于验证正式已改名 BAK / 新正式已替换后的回滚路径（st<=10 避免已释放槽位）。 */
     if ((g_db_svc_inject_after_stage != 0xFFFFFFFFu) &&
         (g_db_svc_inject_after_stage == (uint32_t)stage_idx) &&
-        (stage_idx >= 0) && (stage_idx <= 10))
+        (stage_idx >= 0) && (stage_idx <= 4))
     {
         g_db_svc_inject_after_stage = 0xFFFFFFFFu;
         us_svc_fail(j, -4);
@@ -2002,13 +2040,7 @@ void user_store_poll(void)
         }
         if (changed != 0) { (void)tasks_store(); }
         chat_path(path, (uint32_t)sizeof(path), "13900000099");
-        if (fatfs_ensure_mounted() == 0)
-        {
-            char t[64];
-            (void)f_unlink(path);
-            if (us_derived(path, ".TMP", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
-            if (us_derived(path, ".BAK", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
-        }
+        if (fatfs_ensure_mounted() == 0) { us_remove_all_variants(path); }
         s_nc = -1;
         s_nt = -1;
         contacts_ensure();
@@ -2028,7 +2060,7 @@ void user_store_poll(void)
         g_db_test_res[7] = 0xFFFFFFFFu;
         if (fatfs_ensure_mounted() == 0)
         {
-            (void)f_unlink(path);
+            us_remove_all_variants(path);
             us_clean_copy(bad, sizeof(bad), "YMCHAT,2,999,00000000,900\nBROKEN");
             if (f_open(&f, path, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE)) == FR_OK)
             {
@@ -2046,29 +2078,28 @@ void user_store_poll(void)
     {
         char path[40], t[64];
         chat_path(path, (uint32_t)sizeof(path), "13900000088");
-        if (fatfs_ensure_mounted() == 0)
-        {
-            (void)f_unlink(path);
-            if (us_derived(path, ".TMP", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
-            if (us_derived(path, ".BAK", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
-        }
+        if (fatfs_ensure_mounted() == 0) { us_remove_all_variants(path); }
         break;
     }
     case 12u:
     {
-        /* 半截 TMP 必须被忽略并清掉，正式文件保持原样 */
-        char tmp[64];
+        /* R9-06 v3：损坏“下一代数目标槽”必须被忽略，旧有效槽保持且不封锁 */
+        char dst[64];
         FIL  f;
         UINT bw = 0;
-        static const char bad[] = "YMTASKS,2,99,DEADBEEF,50\nhalf";
-        if (us_derived(US_TASKS_PATH, ".TMP", tmp, sizeof(tmp)) == 0 && fatfs_ensure_mounted() == 0)
+        static const char bad[] = "YMTASKS,3,999,DEADBEEF,50\nhalf";
+        tasks_ensure();
+        if ((us_slot_path(US_TASKS_PATH, (s_t_gen + 1u) & 1u, dst, sizeof(dst)) == 0) &&
+            (fatfs_ensure_mounted() == 0))
         {
-            if (f_open(&f, tmp, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE)) == FR_OK)
+            (void)us_unlink_if_exists(dst);
+            if (f_open(&f, dst, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE)) == FR_OK)
             {
                 (void)f_write(&f, bad, (UINT)(sizeof(bad) - 1u), &bw);
                 (void)f_close(&f);
             }
         }
+        else { dst[0] = 0; }
         s_nt = -1;
         tasks_load();
         g_db_test_res[0] = (uint32_t)s_nt;
@@ -2076,41 +2107,37 @@ void user_store_poll(void)
         g_db_test_res[2] = (uint32_t)s_t_gen;
         {
             FILINFO fi;
-            g_db_test_res[3] = ((f_stat(tmp, &fi) == FR_OK) ? 1u : 0u);
+            g_db_test_res[3] = ((dst[0] != 0) && (f_stat(dst, &fi) == FR_OK)) ? 1u : 0u;
         }
         break;
     }
     case 13u:
     {
-        /* BAK 回滚：正式缺失 + TMP 坏 + BAK 有效 → 恢复 BAK */
-        char bak[64], tmp[64];
+        /* R9-06 v3：高代槽损坏 → 回退另一有效低代槽（专用会话，结束清理） */
+        char path[40], sp[64];
         FIL  f;
         UINT bw = 0;
-        static const char bad[] = "YMTASKS,2,99,DEADBEEF,50\nhalf";
-        tasks_ensure();
-        s_nt = -1;
-        tasks_load();
-        if (tasks_store() != 0) { g_db_test_res[0] = 0xFFFFFFFFu; break; }
-        if ((us_derived(US_TASKS_PATH, ".BAK", bak, sizeof(bak)) != 0) ||
-            (us_derived(US_TASKS_PATH, ".TMP", tmp, sizeof(tmp)) != 0)) { break; }
-        (void)us_unlink_if_exists(bak);
-        (void)us_unlink_if_exists(tmp);
-        if (f_rename(US_TASKS_PATH, bak) != FR_OK) { g_db_test_res[0] = 0xFFFFFFFEu; break; }
-        if (f_open(&f, tmp, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE)) == FR_OK)
+        static const char bad[] = "YMCHAT,3,2,DEADBEEF,4\nxxxx";
+        int rc1, rc2, rcL;
+        chat_path(path, (uint32_t)sizeof(path), "13900000077");
+        us_remove_all_variants(path);
+        rc1 = BoardChat_Append("13900000077", "v3-tui-1");
+        rc2 = BoardChat_Append("13900000077", "v3-tui-2");   /* gen2 → 槽 D0 */
+        if ((us_slot_path(path, 0u, sp, sizeof(sp)) == 0) && (fatfs_ensure_mounted() == 0))
         {
-            (void)f_write(&f, bad, (UINT)(sizeof(bad) - 1u), &bw);
-            (void)f_close(&f);
+            if (f_open(&f, sp, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE)) == FR_OK)
+            {
+                (void)f_write(&f, bad, (UINT)(sizeof(bad) - 1u), &bw);
+                (void)f_close(&f);
+            }
         }
-        s_nt = -1;
-        tasks_load();
-        {
-            FILINFO fi;
-            g_db_test_res[0] = (uint32_t)s_nt;
-            g_db_test_res[1] = (uint32_t)s_t_blocked;
-            g_db_test_res[2] = ((f_stat(tmp, &fi) == FR_OK) ? 1u : 0u);
-            g_db_test_res[3] = ((f_stat(bak, &fi) == FR_OK) ? 1u : 0u);
-            g_db_test_res[4] = (uint32_t)s_t_gen;
-        }
+        rcL = BoardChat_Load("13900000077", s_buf2, 256);
+        g_db_test_res[0] = (uint32_t)rc1;
+        g_db_test_res[1] = (uint32_t)rc2;
+        g_db_test_res[2] = (uint32_t)rcL;
+        g_db_test_res[3] = (strstr(s_buf2, "v3-tui-1") != NULL) ? 1u : 0u;
+        g_db_test_res[4] = (strstr(s_buf2, "v3-tui-2") != NULL) ? 1u : 0u;
+        us_remove_all_variants(path);
         break;
     }
     case 14u:
@@ -2182,9 +2209,9 @@ void user_store_poll(void)
                 }
             }
             chat_path(path, (uint32_t)sizeof(path), "13900056789");
-            (void)f_unlink(path);
+            us_remove_all_variants(path);
             chat_path(path, (uint32_t)sizeof(path), "13900056790");
-            (void)f_unlink(path);
+            us_remove_all_variants(path);
             g_db_test_res[0] = (uint32_t)(ci >= 0 ? 1u : 0u);
             g_db_test_res[1] = (uint32_t)(ti >= 0 ? 1u : 0u);
         }
@@ -2195,30 +2222,34 @@ void user_store_poll(void)
         g_db_test_res[1] = (strstr(s_buf2, "服务消息") != NULL) ? 1u : 0u;
         break;
     case 20u:
-        /* R6 混合故障：只让 BAK 探测返回 IOERR，验证正式/TMP 均不删除。 */
-        {
-            FILINFO fi;
-            char tmp[64], bak[64];
-            (void)us_derived(US_TASKS_PATH, ".TMP", tmp, sizeof(tmp));
-            (void)us_derived(US_TASKS_PATH, ".BAK", bak, sizeof(bak));
-            g_db_inj_io_mask = 4u;
-            s_nt = -1;
-            tasks_load();
-            g_db_test_res[0] = g_db_status;
-            g_db_test_res[1] = (f_stat(US_TASKS_PATH, &fi) == FR_OK) ? 1u : 0u;
-            g_db_test_res[2] = (f_stat(tmp, &fi) == FR_OK) ? 1u : 0u;
-            g_db_test_res[3] = (f_stat(bak, &fi) == FR_OK) ? 1u : 0u;
-        }
+    {
+        /* R9-06 v3：任一槽 IOERR → 整体加载返回 IOERR，不忽略未知状态、不删文件 */
+        char sp0[64], sp1[64];
+        FILINFO fi;
+        tasks_ensure();
+        (void)us_slot_path(US_TASKS_PATH, 0u, sp0, sizeof(sp0));
+        (void)us_slot_path(US_TASKS_PATH, 1u, sp1, sizeof(sp1));
+        g_db_inj_io_mask = 1u;    /* 仅 D0 注入 IOERR */
+        s_nt = -1;
+        tasks_load();
+        g_db_test_res[0] = g_db_status;
+        g_db_test_res[1] = (s_t_blocked != 0) ? 1u : 0u;
+        g_db_test_res[2] = (f_stat(sp0, &fi) == FR_OK) ? 1u : 0u;
+        g_db_test_res[3] = (f_stat(sp1, &fi) == FR_OK) ? 1u : 0u;
         break;
+    }
     case 21u:
-        /* 撤销 BAK 注入，验证 TMP 能正常提升且恢复计数增加。 */
+    {
+        /* 撤销注入：恢复最高有效槽 */
         g_db_inj_io_mask = 0u;
         s_nt = -1;
         tasks_load();
         g_db_test_res[0] = g_db_status;
         g_db_test_res[1] = (uint32_t)s_nt;
-        g_db_test_res[2] = g_db_recover;
+        g_db_test_res[2] = (uint32_t)s_t_gen;
+        g_db_test_res[3] = (uint32_t)s_t_blocked;
         break;
+    }
     case 22u:
         /* R8 队列满回滚：暂停服务，先用 4 个聊天任务填满队列，再验证
          * 联系人编辑/删除、待办新增/勾选在入队失败后内存缓存完整恢复。 */
@@ -2473,14 +2504,12 @@ void user_store_poll(void)
     case 38u:
     {
         /* R9-05：压力测试数据清理（会话 13900002222、联系人 0/1 号码、待办 0 勾选复位） */
-        char path[40], t[64], nm[US_NAME_MAX], nb[US_NUM_MAX];
+        char path[40], nm[US_NAME_MAX], nb[US_NUM_MAX];
         uint32_t n = 0u;
         chat_path(path, (uint32_t)sizeof(path), "13900002222");
         if (fatfs_ensure_mounted() == 0)
         {
-            (void)f_unlink(path);
-            if (us_derived(path, ".TMP", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
-            if (us_derived(path, ".BAK", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
+            us_remove_all_variants(path);
             n = 1u;
         }
         (void)BoardContacts_Count();
@@ -2495,6 +2524,40 @@ void user_store_poll(void)
         (void)BoardTasks_Count();
         if (s_nt > 0) { (void)BoardTasks_SetDoneAsync(0, 0); }
         g_db_test_res[0] = n;
+        break;
+    }
+    case 39u:
+    {
+        /* R9-06：仅 legacy v2 文件存在 → 旧格式读取 → 追加写升级到 v3 槽 */
+        char path[40], hdr[64], body[24], slot[64];
+        FIL  f;
+        FILINFO fi;
+        UINT bw = 0;
+        int rcL, rcA, rcL2;
+        us_clean_copy(body, sizeof(body), "me\tlegacy-msg\n");
+        chat_path(path, (uint32_t)sizeof(path), "13900000066");
+        us_remove_all_variants(path);
+        snprintf(hdr, sizeof(hdr), "YMCHAT,2,7,%08lX,%lu\n",
+                 (unsigned long)us_crc32(body, us_slen(body)), (unsigned long)us_slen(body));
+        if ((fatfs_ensure_mounted() == 0) &&
+            (f_open(&f, path, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE)) == FR_OK))
+        {
+            (void)f_write(&f, hdr, (UINT)us_slen(hdr), &bw);
+            (void)f_write(&f, body, (UINT)us_slen(body), &bw);
+            (void)f_close(&f);
+        }
+        rcL = BoardChat_Load("13900000066", s_buf2, 256);
+        g_db_test_res[0] = (uint32_t)rcL;
+        g_db_test_res[1] = (strstr(s_buf2, "legacy-msg") != NULL) ? 1u : 0u;
+        rcA = BoardChat_Append("13900000066", "v3-msg");
+        g_db_test_res[2] = (uint32_t)rcA;
+        rcL2 = BoardChat_Load("13900000066", s_buf2, 256);
+        g_db_test_res[3] = (uint32_t)rcL2;
+        g_db_test_res[4] = (strstr(s_buf2, "legacy-msg") != NULL) ? 1u : 0u;
+        g_db_test_res[5] = (strstr(s_buf2, "v3-msg") != NULL) ? 1u : 0u;
+        (void)us_slot_path(path, 0u, slot, sizeof(slot));   /* gen8 偶数 → D0 */
+        g_db_test_res[6] = ((f_stat(slot, &fi) == FR_OK) ? 1u : 0u);
+        us_remove_all_variants(path);
         break;
     }
     default:

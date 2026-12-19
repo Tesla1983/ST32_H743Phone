@@ -60,27 +60,29 @@ def main():
     mode(9)
     base = mode(5)
     base_n = base[1]
-    base_recover = rd("g_db_recover")
 
-    # 制造 stage=1 现场：TMP 已验证，正式文件未动
-    bench.wr("g_db_inj_stage", [1])
-    stage = mode(7)
-    hit = rd("g_db_inj_hit")
-    chk(hit == 1 and stage[0] == 0xFFFFFFFF, "stage=1 注入命中，TMP 已写好")
+    # 连做两次成功写入，保证两个槽都已存在（gen G / G+1 分占 D0/D1）
+    mode(7)
+    mode(7)
+    mode(9)
+    time.sleep(0.2)
+    base = mode(5)
+    base_n = base[1]
+    print("基线待办=%d" % base_n)
 
+    # 只让 D0 槽探测返 IOERR：整体加载必须返回 IOERR（不忽略未知槽、不删文件）
     bad = mode(20)
-    print("BAK IOERR 现场 res=%s status=%d recover=%d" %
-          (bad[:4], rd("g_db_status"), rd("g_db_recover")))
-    chk(bad[0] == 3, "恢复返回 US_ST_IOERR（实测 %d）" % bad[0])
-    chk(bad[1] == 1, "正式文件仍存在")
-    chk(bad[2] == 1, "TMP 仍存在，未被提升/删除")
-    chk(rd("g_db_recover") == base_recover, "IOERR 期间不执行恢复提升/删除")
+    print("D0 IOERR res=%s status=%d" % (bad[:4], rd("g_db_status")))
+    chk(bad[0] == 3, "任一槽 IOERR → 恢复返回 US_ST_IOERR（实测 %d）" % bad[0])
+    chk(bad[1] == 1, "IOERR 时待办缓存保持封锁")
+    chk(bad[2] == 1 and bad[3] == 1, "D0/D1 槽文件均仍存在（未被删除）")
+    chk(bad[1] == 1 and bad[2] == 1 and bad[3] == 1, "状态未知槽未被误删/覆盖")
 
     good = mode(21)
-    print("撤销注入后 res=%s status=%d" % (good[:4], rd("g_db_status")))
+    print("撤销注入 res=%s status=%d" % (good[:4], rd("g_db_status")))
     chk(good[0] == 0, "撤销注入后加载成功")
-    chk(good[1] > base_n, "TMP 正常提升，待办 %d→%d" % (base_n, good[1]))
-    chk(rd("g_db_recover") > base_recover, "恢复计数增加")
+    chk(good[1] == base_n, "恢复有效最高槽条数=%d" % good[1])
+    chk(good[3] == 0, "加载不再封锁")
     chk(rd("g_fault") == 0 and rd("g_shell_rc") == 0, "系统健康量正常")
 
     mode(9)

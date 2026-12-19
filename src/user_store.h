@@ -2,18 +2,20 @@
  * 本机用户数据持久化（通讯录 / 待办 / 聊天记录）—— P1-D，2026-12-18
  *
  * 存哪：TF 卡 FatFs，目录 /YMGUI/DATA/（与 /YMGUI/NOTE、/YMGUI/PIC 同级）。
- *   CONTACTS.TXT   "YMCONTACTS,2,<gen>,<CRC32>,<len>\n" + 每行 "姓名\t号码\n"（最多 8 条）
- *   TASKS.TXT      "YMTASKS,2,<gen>,<CRC32>,<len>\n"    + 每行 "0|1\t任务文本\n"（最多 5 条）
- *   CHAT_<号码>.TXT "YMCHAT,2,<gen>,<CRC32>,<len>\n"    + 每行 "me\t消息文本\n"（每个会话对象一份）
+ * R9-06 v3 双槽格式：逻辑路径 CONTACTS.TXT / TASKS.TXT / CHAT_<号码>.TXT 对应
+ * 物理槽 ...TXT.D0 / ...TXT.D1；记录为 "<NAME>,3,<gen>,<CRC32>,<len>\n" + 正文；
+ * 新记录 gen+1 写入槽 (gen & 1)，另一槽保留上一有效版本；读取校验两槽取最高有效
+ * gen（任一槽 IOERR 则整体 IOERR）。旧 v2/v1 文件仅在两槽无有效内容时回退读取，
+ * 下一次写入自动写 v3 槽升级。普通事务无 rename/unlink/stat（6 阶段）。
  *
- * P0 加固（2026-12-18）：
+ * P0 加固（2026-12-18，v2 legacy 回退路径仍保留）：
  *   1) 事务写：写 .TMP → f_sync/f_close 检查 → 回读校验 → 旧正式改名 .BAK →
  *      .TMP 改名正式 → 再校验 → 删 .BAK。启动/加载前扫描 正式/.TMP/.BAK，
  *      选代数最高且校验通过的恢复；半截 .TMP 被忽略清理。
  *   2) 读状态明确区分：OK / NOT_FOUND / CORRUPT / IO_ERROR。I/O 或校验失败
  *      绝不回退默认后允许保存覆盖：显示默认但封锁写入（返回 -5），直到恢复成功；
  *      聊天读取失败时 Append 返回 -5，不重建截断历史。
- *   3) 旧 v1 文件（"<NAME>,1\n" + 正文，无 CRC/代数）仍可读，下次保存升级为 v2。
+ *   3) 旧 v1 文件（"<NAME>,1\n" + 正文，无 CRC/代数）仍可读，下次保存升级。
  *      正文里的 \t / \r / \n 写入前替换成空格，防行结构被注入。
  *
  * ⚠ 缓冲放 SRAM2（.bss_sram2）：DTCM 的 heap0 只剩 ~6 KB 运行时余量且预算闸门
@@ -138,16 +140,16 @@ extern volatile uint32_t g_db_test_arg;    /* 验收钩子参数（模式 25/26/
  *   8 = 读回待办状态 res[0]=条数 [1]=代数 [2]=封锁 [3]=末条是事务测试任务 [4]=done
  *  10 = 写坏聊天会话 13900000088 并试 Load/Append/再 Load（应全部 <0，不覆盖）
  *  11 = 清理聊天 13900000088 文件
- *  12 = 生成半截 TASKS.TXT.TMP 并重载（应忽略并清理，正式不变）
- *  13 = 正式改名 BAK + 写坏 TMP 后重载（应从 BAK 恢复并清理坏 TMP）
+ *  12 = 写入损坏的“下一代数目标槽”并重载（应被忽略，旧有效槽不变）
+ *  13 = 专用会话两代写入后破坏高代槽，重载应从另一有效低代槽回退
  *  14 = 注入读 I/O 错误并重载：显示默认但封锁，保存/追加返回 -5（不覆盖）
  *  15 = 撤销读错误注入并重载：恢复基线
  *  16 = R6 计时：经公开包装执行联系人/待办/聊天写与读取，读 g_db_perf_*
  *  17 = R6 Storage Service：提交联系人/待办/聊天三个异步写，等 g_db_svc_done +3 后用模式 5 复核
  *  18 = 清理模式 17 写入的服务联系人/待办/聊天
  *  19 = 读取服务会话：res[0]=字节，res[1]=含“服务消息”
- *  20 = 只注入 BAK IOERR，res[0]=状态(3=IOERR)，res[1..3]=正式/TMP/BAK 是否存在
- *  21 = 撤销注入并重载，验证 TMP 提升与恢复计数
+ *  20 = 仅 D0 槽 IOERR，res[0]=状态 res[1]=封锁 res[2..3]=D0/D1 是否存在
+ *  21 = 撤销槽 IOERR 注入并重载，恢复最高有效槽
  *  22 = R8 队列满回滚：填满 4 槽后尝试联系人编辑/删除与待办新增/勾选，再丢弃队列
  *  23 = 同一会话连续异步追加 3 条并立即读内存快照
  *  24 = 复位后复核 3 条连续消息全部落盘
@@ -162,6 +164,7 @@ extern volatile uint32_t g_db_test_arg;    /* 验收钩子参数（模式 25/26/
  *  34 = 校验待办 idx=g_db_test_arg 是否“R9待办”；res[0]=Count res[1]=存在 res[2]=done res[3]=当前状态
  *  35 = 清理 R9 待办（文本以 R9 开头），res[0]=删除个数
  *  36 = 队列/压力诊断快照：res[0]=oldest_wait_max_ms res[1]=queue_depth_max res[2]=stage_max_us res[3]=done res[4]=fail res[5]=submitted
+ *  39 = legacy v2 文件读取 → 追加升级为 v3 槽并复核
  * 这些钩子只在 g_db_test 非 0 时执行，常态零行为。 */
 extern volatile uint32_t g_db_test;
 extern volatile uint32_t g_db_test_res[8];

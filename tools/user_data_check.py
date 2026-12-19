@@ -185,7 +185,7 @@ def main():
     check(rd1("g_fault") == 0 and rd1("g_shell_rc") == 0,
           "全程无故障：fault=%d shell_rc=%d" % (rd1("g_fault"), rd1("g_shell_rc")))
 
-    print("== ⑥ 事务阶段断电注入（stage=1/2/3）→ 复位恢复")
+    print("== ⑥ 事务阶段注入（v3 双槽：stage=1 半截槽 / 2 完整未校验 / 3 校验后统计前）→ 复位")
     for stage in (1, 2, 3):
         wr1("g_db_inj_hit", 0)
         wr1("g_db_inj_stage", stage)
@@ -197,31 +197,33 @@ def main():
             fail("stage=%d 复位后主循环未恢复" % stage)
             break
         r = db(8)
-        print("  stage=%d 复位后 res=%s recover=%d" % (stage, r, rd1("g_db_recover")))
-        check(r[0] == base_nt + 1 and r[2] == 0 and r[3] == 1,
-              "stage=%d 恢复出新任务且不封锁：count=%d blocked=%d is_tx=%d" %
-              (stage, r[0], r[2], r[3]))
-        if stage in (1, 2):
-            check(rd1("g_db_recover") > 0, "stage=%d 由启动恢复提升 TMP（g_db_recover=%d）" %
-                  (stage, rd1("g_db_recover")))
+        print("  stage=%d 复位后 res=%s" % (stage, r))
+        if stage == 1:
+            check(r[0] == base_nt and r[2] == 0,
+                  "stage=1 半截槽被忽略、旧有效槽保持且不封锁：count=%d blocked=%d" %
+                  (r[0], r[2]))
         else:
-            check(rd1("g_db_recover") == 0, "stage=3 正式已是新版本，无需提升（g_db_recover=%d）" %
-                  rd1("g_db_recover"))
+            check(r[0] == base_nt + 1 and r[2] == 0 and r[3] == 1,
+                  "stage=%d 有效新槽被选用、不封锁：count=%d blocked=%d is_tx=%d" %
+                  (stage, r[0], r[2], r[3]))
         r = db(9)
         check(r[0] == base_nc and r[1] == base_nt,
               "stage=%d 清理恢复基线：%d/%d" % (stage, r[0], r[1]))
 
-    print("== ⑦ 半截 TMP 被忽略并清理")
+    print("== ⑦ v3 下一代数目标槽损坏被忽略（旧有效槽保持不变）")
+    db(5)
     r = db(12)
     print("  res =", r)
-    check(r[0] == base_nt and r[1] == 0, "正式待办不变且不封锁：count=%d blocked=%d" % (r[0], r[1]))
-    check(r[3] == 0, "坏 TMP 已清理（存在=%d）" % r[3])
+    check(r[0] == base_nt and r[1] == 0 and r[2] > 0,
+          "旧有效槽保持且不封锁：count=%d blocked=%d gen=%d" % (r[0], r[1], r[2]))
+    check(r[3] == 1, "坏目标槽被写入但加载忽略（后续写入覆盖）")
 
-    print("== ⑧ 正式缺失 + 坏 TMP + 有效 BAK → 从 BAK 回滚")
+    print("== ⑧ v3 高代槽损坏 → 回退另一有效低代槽")
     r = db(13)
     print("  res =", r)
-    check(r[0] == base_nt and r[1] == 0, "从 BAK 恢复条数且不封锁：count=%d blocked=%d" % (r[0], r[1]))
-    check(r[2] == 0 and r[3] == 0, "坏 TMP/BAK 清理完毕：tmp=%d bak=%d" % (r[2], r[3]))
+    check(r[0] == 0 and r[1] == 0 and r[2] > 0, "两代写入成功且损坏后仍可加载 rc=%d/%d/%d" %
+          (s32(r[0]), s32(r[1]), s32(r[2])))
+    check(r[3] == 1 and r[4] == 0, "回退到低代有效槽（含 v3-tui-1=1，不含损坏的 v3-tui-2）")
 
     print("== ⑨ 聊天文件损坏：拒绝读取/追加，不覆盖历史")
     r = db(10)
@@ -243,6 +245,14 @@ def main():
     check(r[0] == base_nc and r[1] == 0 and r[2] == base_nt and r[3] == 0,
           "撤销错误后恢复基线且未写入非法数据：C=%d/%d T=%d/%d" % (r[0], r[1], r[2], r[3]))
 
+    print("== ⑪ legacy v2 迁移：仅旧格式文件存在 → 读取 → 追加升级为 v3 双槽")
+    r = db(39)
+    print("  res =", r)
+    check(r[0] > 0 and r[1] == 1, "legacy v2 记录可直接读取（字节=%d）" % r[0])
+    check(r[2] == 0, "追加写返回成功（rc=%d）" % s32(r[2]))
+    check(r[3] > 0 and r[4] == 1 and r[5] == 1, "追加后读取含旧+新内容（legacy + v3）")
+    check(r[6] == 1, "新记录已写入 v3 槽 .D0")
+
     check(rd1("g_fault") == 0 and rd1("g_shell_rc") == 0,
           "收尾无故障：fault=%d shell_rc=%d" % (rd1("g_fault"), rd1("g_shell_rc")))
 
@@ -252,7 +262,7 @@ def main():
         for f in FAILS:
             print("  - " + f)
         return 1
-    print("[PASS] 用户数据：正常读写 + 事务阶段断电恢复 + BAK 回滚 + 坏文件/IO 错误防覆盖，全部通过。")
+    print("[PASS] 用户数据：正常读写 + v3 双槽/阶段注入 + 损坏回退 + legacy 迁移 + 坏文件/IO 错误防覆盖，全部通过。")
     return 0
 
 

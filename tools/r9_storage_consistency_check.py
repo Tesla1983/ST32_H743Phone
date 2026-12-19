@@ -163,7 +163,7 @@ def main():
     chk(v[1] == t_base, "清理后待办回到基线 %d" % v[1])
 
     # ---------- D) 全阶段注入 ----------
-    print("== D. 事务阶段故障注入（before 0..11 / after 0..10） ==")
+    print("== D. 事务阶段故障注入（v3 before 0..5 / after 0..4） ==")
     b = mode(26)
     base_num = b[1]
     chk(b[0] == 1 and base_num != 0, "联系人0 基线号码解析成功（后8位=%d）" % base_num)
@@ -176,7 +176,8 @@ def main():
     b2 = mode(26)
     chk(b2[1] == seq, "正常写入号码=%d 生效" % seq)
     cur_num = seq
-    cases = [("before", k, k) for k in range(12)] + [("after", k, k + 1) for k in range(11)]
+    # v3 双槽事务 6 阶段：0=setup 1=open+hdr 2=body 3=sync 4=close 5=verify
+    cases = [("before", k, k) for k in range(6)] + [("after", k, k + 1) for k in range(5)]
     for kind, k, exp_stage in cases:
         seq += 1
         f0 = rd("g_db_svc_fail")
@@ -203,7 +204,7 @@ def main():
         if not ok_sub or not ok_fail:
             reset()
             mode(5)
-    chk(all_ok, "全部 23 个注入用例：失败失败终态/回滚/队列继续 均符合预期")
+    chk(all_ok, "全部 11 个注入用例：失败终态/回滚/队列继续 均符合预期")
 
     # 恢复测试前号码
     b = mode(26)

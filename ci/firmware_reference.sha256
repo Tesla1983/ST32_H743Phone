@@ -2494,5 +2494,5 @@
 # 上板：qspi_suspend_probe.py --repeat 3 PASS（SR1.BUSY=0/SR2.SUS=1/XIP 0 失配/
 # Resume 擦除完成）；img_slice_check / jpeg_check / loop_concurrency_check --no-bt 回归见提交说明；
 # check_size_budget.py stm32 PASS；verify_board_image 全量一致。
-4086018698b1b35f9c7aceccd1eb0b6e40762003c346fcf97e41b7cd82ed293f  ymgui-h743.bin
-ed6edf7c320e9e15170b24c9e755284cb9d086e4f404718c8c84ae570be1f1e3  ymgui-h743.elf
+74bda2b9df77efad7e62067eba85b8d60588e937008cb59bde35f037c8fffac4  ymgui-h743.bin
+d6ab5fe44e3cd9626d92ede8686bb925ba5c1c94494fa52ec2eac935630fbf37  ymgui-h743.elf
