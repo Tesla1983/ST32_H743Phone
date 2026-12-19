@@ -41,8 +41,15 @@
 #define US_ST_CORRUPT   2u    /* 存在但格式/CRC/长度不对 */
 #define US_ST_IOERR     3u    /* 卡读写/挂载异常 */
 
+/* R10-04 加载恢复等级（g_db_load_level）：不允许把旧版本救援伪装成普通成功 */
+#define US_LVL_NORMAL   0u    /* v3 双槽最高有效版本 */
+#define US_LVL_DEGRADED 1u    /* v3 低代槽恢复：另一槽损坏/不可用，回退到上一有效版本 */
+#define US_LVL_LEGACY   2u    /* v3 双槽均无有效数据，回退 legacy v1/v2（旧版本救援） */
+#define US_LVL_UNKNOWN  3u    /* I/O 或校验异常，数据状态未知（业务写入封锁） */
+#define US_LVL_EMPTY    4u    /* 确实没有文件（首次使用/默认值） */
+
 /* ---- 诊断（DTCM .bss，SWD 可读，验收脚本用）---- */
-extern volatile uint32_t g_db_rc;       /* 最近一次存储操作结果：0=成功，<0=错误（-1 挂载/-2 参数/-3 满/-4 卡写失败/-5 存储异常封锁） */
+extern volatile uint32_t g_db_rc;       /* 最近一次存储操作结果：0=成功，<0=错误（-1 挂载/-2 参数/-3 满/-4 卡写失败/-5 存储异常封锁/-7 结果未知：撤销删除失败） */
 extern volatile uint32_t g_db_bytes;    /* 最近一次读/写文件的字节数 */
 extern volatile uint32_t g_db_loads;    /* 从卡上成功加载次数（惰性加载触发计数） */
 extern volatile uint32_t g_db_saves;    /* 成功写盘次数 */
@@ -52,7 +59,11 @@ extern volatile uint32_t g_db_recover;  /* 启动恢复（提升 TMP / 回滚 BA
 extern volatile uint32_t g_db_inj_stage;/* 事务阶段注入：1=TMP 写完 / 2=已转 BAK / 3=已替换未删 BAK */
 extern volatile uint32_t g_db_inj_hit;  /* 本次注入命中阶段（非 0 时调用方不自动重载，测试随后复位） */
 extern volatile uint32_t g_db_inj_io;   /* 1=强制读返回 I/O 错误（防覆盖测试） */
-extern volatile uint32_t g_db_inj_io_mask; /* bit0=正式 bit1=TMP bit2=BAK 独立 I/O 注入 */
+extern volatile uint32_t g_db_inj_io_mask; /* bit0=D0(旧正式) bit1=D1(旧TMP) bit2=旧BAK 独立 I/O 注入 */
+extern volatile uint32_t g_db_load_level;  /* R10-04 最近一次加载恢复等级 US_LVL_* */
+extern volatile uint32_t g_db_unknown;     /* R10-03 同步写结果未知（撤销删除失败）次数 */
+extern volatile uint32_t g_db_inj_unlink_fail; /* >0：下一次目标槽回滚/撤销删除强制失败一次并自减 */
+extern volatile uint32_t g_db_inj_unlink_hits; /* 注入命中次数 */
 
 /* ---- 通讯录 ----
  * Count/Get 只读缓存（首次调用惰性从卡加载；缺失则给默认 4 条）。
@@ -80,7 +91,8 @@ int  BoardChat_Load(const char* peer, char* out, int n);
 int  BoardChat_Append(const char* peer, const char* text);
 
 /* ---- R6 Storage Service：UI 用异步提交，内存立即生效、落盘由主循环分阶段推进 ----
- * 返回值与同步版一致；队列满返回 -6。写失败只反映在 g_db_rc / g_db_svc_fail，
+ * 返回值与同步版一致；队列满返回 -6；-7=结果未知（撤销删除失败，见 R10-03）。
+ * 写失败只反映在 g_db_rc / g_db_svc_fail，
  * 内存态会在下次重新加载时按卡上事务结果重同步。 */
 int  BoardContacts_SaveAsync(int i, const char* name, const char* number);
 int  BoardContacts_DeleteAsync(int i);
@@ -107,6 +119,7 @@ extern volatile uint32_t g_db_svc_dropped;      /* 失败后已释放的槽位�
 extern volatile uint32_t g_db_svc_pause;        /* 诊断：暂停服务推进 */
 extern volatile uint32_t g_db_svc_pause_on_fail; /* R9 诊断：事务失败后自动暂停 */
 extern volatile uint32_t g_db_svc_pending;      /* 当前队列任务数（每拍刷新） */
+extern volatile uint32_t g_db_svc_unknown;      /* R10-03 失败但目标槽撤销删除失败（结果未知）次数 */
 extern volatile uint32_t g_db_svc_clear_req;    /* 诊断：清空队列并失效缓存 */
 extern volatile uint32_t g_db_svc_last_job;     /* 最近提交事务编号 */
 extern volatile uint32_t g_db_svc_oldest_wait_ms;     /* 当前队列中最老事务已等待 ms */
@@ -165,6 +178,14 @@ extern volatile uint32_t g_db_test_arg;    /* 验收钩子参数（模式 25/26/
  *  35 = 清理 R9 待办（文本以 R9 开头），res[0]=删除个数
  *  36 = 队列/压力诊断快照：res[0]=oldest_wait_max_ms res[1]=queue_depth_max res[2]=stage_max_us res[3]=done res[4]=fail res[5]=submitted
  *  39 = legacy v2 文件读取 → 追加升级为 v3 槽并复核
+ *  40 = R10 确保专用联系人「R10目标 / 13911120000」已提交；res[0]=rc res[1]=条数 res[2]=代数 res[3]=加载等级
+ *  41 = R10 连续修改三次入队（暂停队列，注入队首 stage5 失败）；res[0]=idx res[1..3]=job res[4]=提交成功
+ *  42 = R10 直接从盘重载联系人并报告：res[0]=条数 res[1]=匹配码(0其他 1目标 2R10A 3R10B 4R10C 5R10X 6R10Y 7R10Z)
+ *       res[2]=封锁 res[3]=状态 res[4]=加载等级 res[5]=代数 res[6]=槽存在位图 res[7]=槽有效位图
+ *  43 = R10 清理名字以 "R10" 开头的联系人（同步删除）；res[0]=删除个数 res[1]=剩余条数
+ *  44 = R10 异步编辑 R10联系人：g_db_test_arg=0→R10X/13911120009，1→R10Y/13911120010；res[0]=rc res[1]=job
+ *  45 = R10 同步编辑 R10联系人为 R10Z/13911120011；res[0]=rc res[1]=idx res[2]=代数
+ *  46 = R10 legacy 救援：双槽损坏 + v2 旧文件有效 → 读取标记 US_LVL_LEGACY；res[0]=rc res[1]=含旧内容 res[2]=等级 res[3]=状态
  * 这些钩子只在 g_db_test 非 0 时执行，常态零行为。 */
 extern volatile uint32_t g_db_test;
 extern volatile uint32_t g_db_test_res[8];

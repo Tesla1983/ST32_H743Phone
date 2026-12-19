@@ -100,6 +100,7 @@ int          bt_recv_busy(void);         /* 1 = 会话在跑（UI 该显示进�
 extern volatile uint32_t g_bt_sess;      /* 开启过的会话数 */
 extern volatile uint32_t g_bt_chunks;    /* 成功写进 TF 的块数 */
 extern volatile uint32_t g_bt_bytes;     /* 写进 TF 的总字节数（= 文件大小）*/
+extern volatile uint32_t g_bt_over_total;/* R10：超出声明总长被丢弃的块/越界次数 */
 extern volatile uint32_t g_bt_crc_bad;   /* 收到的坏块数（CRC 不过）*/
 extern volatile uint32_t g_bt_retx;      /* 重取块的次数（>0 = 路上丢过块但被兜住了）*/
 extern volatile uint32_t g_bt_get_n;     /* 发出的 $?BTF,GET 次数 */

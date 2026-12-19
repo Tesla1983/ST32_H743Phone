@@ -113,6 +113,7 @@ static char     s_path[IMG_PATH_MAX];        /* 完整路径 */
 volatile uint32_t g_bt_sess;
 volatile uint32_t g_bt_chunks;
 volatile uint32_t g_bt_bytes;
+volatile uint32_t g_bt_over_total;  /* R10：已收满总长后仍收到/越界的块次数（丢弃不写） */
 volatile uint32_t g_bt_crc_bad;
 volatile uint32_t g_bt_retx;
 volatile uint32_t g_bt_get_n;
@@ -293,6 +294,22 @@ static int write_chunk(uint32_t len)
 
     if (!s_fopened || len == 0u || len > UART_LINK_BODY_CAP) { g_bt_err = BTE_WRITE; return -1; }
 
+    /* R10：若对端已声明总长，超出部分的块/字节一律不写（重复投递或越界），
+     * 只记诊断计数，避免文件尾多出脏字节让 g_bt_bytes/WAV/BMP 长度漂移。 */
+    if (s_total != 0u)
+    {
+        if (s_recv >= s_total)
+        {
+            g_bt_over_total++;
+            return 0;
+        }
+        if ((s_recv + len) > s_total)
+        {
+            g_bt_over_total++;
+            len = s_total - s_recv;
+        }
+    }
+
     fr = f_write(&s_fil, src, (UINT)len, &bw);
     g_bt_fs_rc = (uint32_t)fr;
     g_bt_wr    = (uint32_t)bw;
@@ -313,6 +330,7 @@ static void reset_session(void)
     s_opening   = 0u;
     s_seq       = 0u;
     s_recv      = 0u;
+    g_bt_bytes  = 0u;
     s_total     = 0u;
     s_retry     = 0u;
     s_need_get  = 0u;

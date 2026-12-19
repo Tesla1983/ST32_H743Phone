@@ -50,7 +50,11 @@ volatile uint32_t g_db_recover = 0;    /* 启动恢复提升/回滚次数 */
 volatile uint32_t g_db_inj_stage = 0;  /* 事务阶段注入：1/2/3 */
 volatile uint32_t g_db_inj_hit   = 0;  /* 命中阶段（非 0 时调用方不做自动重载） */
 volatile uint32_t g_db_inj_io    = 0;  /* 1=强制所有读路径返回 I/O 错误（兼容旧用例） */
-volatile uint32_t g_db_inj_io_mask = 0; /* 按文件注入：bit0=正式 bit1=TMP bit2=BAK */
+volatile uint32_t g_db_inj_io_mask = 0; /* 按槽注入：bit0=D0 bit1=D1 bit2=旧BAK */
+volatile uint32_t g_db_load_level  = US_LVL_EMPTY; /* R10-04：最近加载恢复等级 */
+volatile uint32_t g_db_unknown     = 0;  /* R10-03：同步写结果未知（撤销删除失败）次数 */
+volatile uint32_t g_db_inj_unlink_fail = 0; /* >0：下一次目标槽回滚/撤销删除强制失败一次 */
+volatile uint32_t g_db_inj_unlink_hits = 0;
 
 /* R6 存储耗时诊断（us，DWT@400MHz）：UI 回调总耗时 + 事务各阶段。
  * 阶段：0 mount/mkdir，1 TMP 写+sync+close，2 TMP 回读校验，
@@ -188,6 +192,80 @@ static int us_unlink_if_exists(const char* path)
 {
     FRESULT fr = f_unlink(path);
     return ((fr == FR_OK) || (fr == FR_NO_FILE) || (fr == FR_NO_PATH)) ? 0 : -1;
+}
+
+/* ===================== R10-01 路径级已提交代数缓存 =====================
+ * 记录每个逻辑路径“当前已提交（盘上最高有效）的 v3 代数”。异步任务在
+ * stage 1 打开目标槽前以 base+1 重新排定代数与槽位：任一前序任务失败
+ * 被释放后，后续任务自动落到“最后有效槽的另一侧”，绝不会用
+ * FA_CREATE_ALWAYS 截断唯一有效数据（修复 v3 首版按入队代数选槽的跳号风险）。 */
+#define US_GEN_CACHE_N 6u
+typedef struct
+{
+    char     path[48];
+    uint32_t gen;
+    uint8_t  valid;
+} UsGenCache;
+
+__attribute__((section(".bss_sram2"), aligned(8)))
+static UsGenCache s_gen_cache[US_GEN_CACHE_N];
+static uint8_t s_gen_rr = 0u;
+
+static void us_gen_set(const char* path, uint32_t gen)
+{
+    uint32_t i, slot = 0xFFFFFFFFu;
+    for (i = 0u; i < US_GEN_CACHE_N; ++i)
+    {
+        if ((s_gen_cache[i].valid != 0u) && (strcmp(s_gen_cache[i].path, path) == 0))
+        {
+            s_gen_cache[i].gen = gen;
+            return;
+        }
+        if ((slot == 0xFFFFFFFFu) && (s_gen_cache[i].valid == 0u)) { slot = i; }
+    }
+    if (slot == 0xFFFFFFFFu)
+    {
+        slot = (uint32_t)s_gen_rr;      /* 表满：轮转覆盖最旧表项 */
+        s_gen_rr = (uint8_t)((s_gen_rr + 1u) % US_GEN_CACHE_N);
+        s_gen_cache[slot].valid = 0u;
+    }
+    {
+        uint32_t k = 0u;
+        while ((k + 1u < sizeof(s_gen_cache[slot].path)) && (path[k] != 0))
+        {
+            s_gen_cache[slot].path[k] = path[k];
+            k++;
+        }
+        s_gen_cache[slot].path[k] = 0;
+    }
+    s_gen_cache[slot].gen = gen;
+    s_gen_cache[slot].valid = 1u;
+}
+
+static int us_gen_get(const char* path, uint32_t* out_gen)
+{
+    uint32_t i;
+    for (i = 0u; i < US_GEN_CACHE_N; ++i)
+    {
+        if ((s_gen_cache[i].valid != 0u) && (strcmp(s_gen_cache[i].path, path) == 0))
+        {
+            if (out_gen != NULL) { *out_gen = s_gen_cache[i].gen; }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 目标槽回滚/撤销删除：检查注入并返回真实结果（0=已删/本不存在，-1=删除失败）。 */
+static int us_unlink_target(const char* path)
+{
+    if (g_db_inj_unlink_fail != 0u)
+    {
+        g_db_inj_unlink_fail--;
+        g_db_inj_unlink_hits++;
+        return -1;
+    }
+    return us_unlink_if_exists(path);
 }
 
 /* 标准 CRC32（反射多项式 0xEDB88320），逐位实现省查表 Flash。 */
@@ -466,14 +544,16 @@ static int us_read_slot(const char* spath, const char* name, char* dst, uint32_t
 /* 两槽中选择 gen 最高且校验通过的正文到 s_buf。
  * 任一槽 I/O 失败 -> IOERR（未知状态不得被忽略）；
  * 两槽都不存在 -> NF（交给 legacy v1/v2 回退）；
- * 槽存在但都无效 -> CORRUPT。 */
+ * 槽存在但都无效 -> CORRUPT。
+ * R10-04：out_degraded=1 表示“另一槽存在但损坏/无效，本次靠低代有效槽恢复”。 */
 static int us_load_slots(const char* path, const char* name, uint32_t maxlen,
-                         uint32_t* out_len, uint32_t* out_gen)
+                         uint32_t* out_len, uint32_t* out_gen, int* out_degraded)
 {
     char sp0[64], sp1[64];
     uint32_t l0 = 0u, g0 = 0u, l1 = 0u, g1 = 0u;
     int st0, st1, best = -1;
 
+    if (out_degraded != NULL) { *out_degraded = 0; }
     s_buf[0] = 0;
     if ((us_slot_path(path, 0u, sp0, sizeof(sp0)) != 0) ||
         (us_slot_path(path, 1u, sp1, sizeof(sp1)) != 0)) { return US_ST_IOERR; }
@@ -490,12 +570,14 @@ static int us_load_slots(const char* path, const char* name, uint32_t maxlen,
 
     if (best == 0)
     {
+        if ((out_degraded != NULL) && (st1 == US_ST_CORRUPT)) { *out_degraded = 1; }
         *out_len = l0;
         *out_gen = g0;
         return US_ST_OK;
     }
     if (best == 1)
     {
+        if ((out_degraded != NULL) && (st0 == US_ST_CORRUPT)) { *out_degraded = 1; }
         memcpy(s_buf, s_buf2, l1 + 1u);
         *out_len = l1;
         *out_gen = g1;
@@ -669,22 +751,98 @@ static int us_load_legacy(const char* path, const char* name, uint32_t maxlen,
     return US_ST_OK;
 }
 
-/* 统一加载：优先 v3 双槽；仅当两槽都不存在/都无效时回退 legacy v1/v2。 */
+/* 统一加载：优先 v3 双槽；仅当两槽都不存在/都无效时回退 legacy v1/v2。
+ * R10-04：同时记录加载恢复等级 g_db_load_level，调用方/验收可区分：
+ *   0 正常 v3 最新槽；1 v3 低代槽降级；2 legacy 旧版本救援；3 未知；4 无文件。 */
 static int us_load(const char* path, const char* name, uint32_t maxlen,
                    uint32_t* out_len, uint32_t* out_gen)
 {
-    int st = us_load_slots(path, name, maxlen, out_len, out_gen);
+    int deg = 0;
+    int st = us_load_slots(path, name, maxlen, out_len, out_gen, &deg);
     int ls;
-    if (st == US_ST_OK) { g_db_status = US_ST_OK; return US_ST_OK; }
-    if (st == US_ST_IOERR) { g_db_status = US_ST_IOERR; return US_ST_IOERR; }
+    if (st == US_ST_OK)
+    {
+        g_db_status = US_ST_OK;
+        g_db_load_level = (deg != 0) ? US_LVL_DEGRADED : US_LVL_NORMAL;
+        us_gen_set(path, *out_gen);
+        return US_ST_OK;
+    }
+    if (st == US_ST_IOERR)
+    {
+        g_db_status = US_ST_IOERR;
+        g_db_load_level = US_LVL_UNKNOWN;
+        return US_ST_IOERR;
+    }
     ls = us_load_legacy(path, name, maxlen, out_len, out_gen);
-    if ((ls == US_ST_OK) || (ls == US_ST_IOERR)) { return ls; }
+    if (ls == US_ST_OK)
+    {
+        g_db_load_level = US_LVL_LEGACY;
+        us_gen_set(path, *out_gen);
+        return US_ST_OK;
+    }
+    if (ls == US_ST_IOERR)
+    {
+        g_db_load_level = US_LVL_UNKNOWN;
+        return US_ST_IOERR;
+    }
     if (st == US_ST_CORRUPT)
     {
         g_db_status = US_ST_CORRUPT;
+        g_db_load_level = US_LVL_UNKNOWN;
         return US_ST_CORRUPT;
     }
+    if (ls == US_ST_NF)
+    {
+        g_db_load_level = US_LVL_EMPTY;
+        us_gen_set(path, 0u);
+    }
+    else
+    {
+        g_db_load_level = US_LVL_UNKNOWN;   /* legacy 损坏 */
+    }
     return ls;   /* NF（两槽均无文件且 legacy 也无文件）或 legacy 损坏 */
+}
+
+/* R10-01：缓存未知时从盘上重新确定某路径的已提交 v3 代数（写任务 stage 1 兜底）。
+ * 返回 0=已确定（含“确实无文件 → 0 代”），-1=状态未知（IOERR/损坏，拒绝写入）。 */
+static int us_gen_rescan(const char* path, const char* name)
+{
+    uint32_t len = 0u, gen = 0u;
+    int deg = 0;
+    int st = us_load_slots(path, name, US_BUF_MAX - 1u, &len, &gen, &deg);
+    if (st == US_ST_OK)
+    {
+        g_db_load_level = (deg != 0) ? US_LVL_DEGRADED : US_LVL_NORMAL;
+        us_gen_set(path, gen);
+        return 0;
+    }
+    if (st == US_ST_NF)
+    {
+        int ls = us_load_legacy(path, name, US_BUF_MAX - 1u, &len, &gen);
+        if (ls == US_ST_OK)
+        {
+            g_db_load_level = US_LVL_LEGACY;
+            us_gen_set(path, gen);
+            return 0;
+        }
+        if (ls == US_ST_NF)
+        {
+            g_db_load_level = US_LVL_EMPTY;
+            us_gen_set(path, 0u);
+            return 0;
+        }
+        g_db_load_level = US_LVL_UNKNOWN;
+        return -1;
+    }
+    if (st == US_ST_CORRUPT)
+    {
+        /* 两槽都坏且无 legacy：无有效 v3 数据，从第 1 代重新开始（写覆盖其中一槽） */
+        g_db_load_level = US_LVL_UNKNOWN;
+        us_gen_set(path, 0u);
+        return 0;
+    }
+    g_db_load_level = US_LVL_UNKNOWN;
+    return -1;    /* IOERR：状态未知，不写 */
 }
 
 /* 注入点命中判定（一次性）：测试在 stage 1/2/3 留出“刚断电”的文件现场。 */
@@ -713,6 +871,12 @@ static int us_write_tx(const char* path, const char* name,
     uint32_t pt0 = us_perf_now();
 
     if (len > (US_BUF_MAX - US_HDR_MAX)) { g_db_rc = (uint32_t)FR_DENIED; return -4; }
+    /* R10-01 硬保护：若已知已提交代数，目标代数必须严格大于它（落在另一槽），
+     * 不允许用旧代/同代覆盖当前唯一有效槽。 */
+    {
+        uint32_t cur = 0u;
+        if ((us_gen_get(path, &cur) != 0) && (gen <= cur)) { gen = cur + 1u; }
+    }
     if (us_slot_path(path, gen & 1u, dst, sizeof(dst)) != 0)
     {
         g_db_rc = (uint32_t)FR_INVALID_NAME;
@@ -748,7 +912,13 @@ static int us_write_tx(const char* path, const char* name,
     if ((fr == FR_OK) && (frc != FR_OK)) { fr = frc; }
     if (fr != FR_OK)
     {
-        (void)f_unlink(dst);
+        /* R10-03：回滚删除必须检查结果；删不掉时新半截槽可能仍在，结果未知 */
+        if (us_unlink_target(dst) != 0)
+        {
+            g_db_unknown++;
+            g_db_rc = (uint32_t)fr;
+            return -7;
+        }
         g_db_rc = (uint32_t)fr;
         return -4;
     }
@@ -762,7 +932,12 @@ static int us_write_tx(const char* path, const char* name,
     st = us_probe(dst, name, &pg);
     if ((st != US_ST_OK) || (pg != gen))
     {
-        (void)f_unlink(dst);
+        if (us_unlink_target(dst) != 0)
+        {
+            g_db_unknown++;
+            g_db_rc = (uint32_t)FR_INT_ERR;
+            return -7;
+        }
         g_db_rc = (uint32_t)FR_INT_ERR;
         return -4;
     }
@@ -777,6 +952,7 @@ static int us_write_tx(const char* path, const char* name,
     g_db_bytes = len;
     g_db_gen   = gen;
     g_db_rc    = 0;
+    us_gen_set(path, gen);
     return 0;
 }
 
@@ -960,15 +1136,18 @@ int BoardContacts_Save(int i, const char* name, const char* number)
     us_copy(s_contacts[idx].name, sizeof(s_contacts[idx].name), cn);
     us_copy(s_contacts[idx].num,  sizeof(s_contacts[idx].num),  cm);
 
-    if (contacts_store() != 0)
     {
-        s_nc = old_n;
-        if (g_db_inj_hit == 0u)
+        int wrc = contacts_store();
+        if (wrc != 0)
         {
-            s_nc = -1;                 /* 写失败：从卡重同步（恢复逻辑会挑可用版本） */
-            contacts_ensure();
+            s_nc = old_n;
+            if (g_db_inj_hit == 0u)
+            {
+                s_nc = -1;                 /* 写失败：从卡重同步（恢复逻辑会挑可用版本） */
+                contacts_ensure();
+            }
+            return (wrc == -7) ? -7 : -4;  /* R10-03：撤销删除失败 = 结果未知 */
         }
-        return -4;
     }
     return idx;
 }
@@ -982,14 +1161,17 @@ int BoardContacts_Delete(int i)
     if ((i < 0) || (i >= s_nc)) { return -2; }
     for (k = i; k + 1 < s_nc; ++k) { s_contacts[k] = s_contacts[k + 1]; }
     s_nc--;
-    if (contacts_store() != 0)
     {
-        if (g_db_inj_hit == 0u)
+        int wrc = contacts_store();
+        if (wrc != 0)
         {
-            s_nc = -1;
-            contacts_ensure();
+            if (g_db_inj_hit == 0u)
+            {
+                s_nc = -1;
+                contacts_ensure();
+            }
+            return (wrc == -7) ? -7 : -4;
         }
-        return -4;
     }
     return 0;
 }
@@ -1144,14 +1326,17 @@ int BoardTasks_SetDone(int i, int done)
     if (tasks_unblock() != 0) { g_db_rc = (uint32_t)FR_DENIED; return -5; }
     if ((i < 0) || (i >= s_nt)) { return -2; }
     s_tasks[i].done = (done != 0) ? 1u : 0u;
-    if (tasks_store() != 0)
     {
-        if (g_db_inj_hit == 0u)
+        int wrc = tasks_store();
+        if (wrc != 0)
         {
-            s_nt = -1;
-            tasks_ensure();
+            if (g_db_inj_hit == 0u)
+            {
+                s_nt = -1;
+                tasks_ensure();
+            }
+            return (wrc == -7) ? -7 : -4;
         }
-        return -4;
     }
     return 0;
 }
@@ -1170,14 +1355,17 @@ int BoardTasks_Add(const char* text)
     us_copy(s_tasks[idx].text, sizeof(s_tasks[idx].text), ct);
     s_tasks[idx].done = 0;
     s_nt++;
-    if (tasks_store() != 0)
     {
-        if (g_db_inj_hit == 0u)
+        int wrc = tasks_store();
+        if (wrc != 0)
         {
-            s_nt = -1;
-            tasks_ensure();
+            if (g_db_inj_hit == 0u)
+            {
+                s_nt = -1;
+                tasks_ensure();
+            }
+            return (wrc == -7) ? -7 : -4;
         }
-        return -4;
     }
     return idx;
 }
@@ -1301,7 +1489,7 @@ int BoardChat_Append(const char* peer, const char* text)
     s_buf2[k] = 0;
 
     rc = us_write_tx(path, US_CHAT_NAME, s_buf2, k, gen + 1u);
-    return (rc == 0) ? 0 : -4;
+    return (rc == 0) ? 0 : ((rc == -7) ? -7 : -4);
 }
 
 /* ===================== R6 分阶段 Storage Service =====================
@@ -1356,6 +1544,7 @@ volatile uint32_t g_db_svc_stage_max_us[12];
 volatile uint32_t g_db_svc_inject_stage = 0xFFFFFFFFu; /* 指定阶段强制失败一次；0xFFFFFFFF=关 */
 volatile uint32_t g_db_svc_last_fail_stage = 0xFFFFFFFFu;
 volatile uint32_t g_db_svc_dropped = 0;
+volatile uint32_t g_db_svc_unknown = 0;   /* R10-03：失败但目标槽撤销删除失败（结果未知）次数 */
 volatile uint32_t g_db_svc_pause = 0;       /* 诊断：1=暂停推进（测试队列满） */
 volatile uint32_t g_db_svc_pause_on_fail = 0; /* R9 诊断：事务失败后自动暂停（确定性读取队列快照） */
 volatile uint32_t g_db_svc_pending = 0;       /* 当前队列任务数（每拍刷新，SWD 可读） */
@@ -1450,6 +1639,7 @@ static int us_svc_latest_body(const char* path, char* dst, uint32_t cap,
 
 static void us_svc_gen_done(UsSvcJob* j)
 {
+    us_gen_set(j->path, j->gen);        /* R10-01：记录已提交代数 */
     if (j->kind == US_SVC_K_CONTACTS) { s_c_gen = j->gen; }
     else if (j->kind == US_SVC_K_TASKS) { s_t_gen = j->gen; }
 }
@@ -1501,13 +1691,20 @@ int BoardStore_JobState(uint32_t job_id)
 static void us_svc_fail(UsSvcJob* j, int rc)
 {
     uint32_t fail_stage = (uint32_t)j->stage;
+    int out_unknown = 0;
 
     if (s_svc_open != 0u) { (void)f_close(&s_svc_file); s_svc_open = 0u; }
     /* R9-06 v3：失败只撤销本次目标槽；另一槽（上一有效版本）绝不触碰。
-     * 目标槽在打开前失败则 target_touched=0，保持原文件（可能是更旧有效槽）。 */
+     * 目标槽在打开前失败则 target_touched=0，保持原文件（可能是更旧有效槽）。
+     * R10-03：撤销删除必须检查结果；删不掉时目标槽可能仍残留完整新版本，
+     * 本事务终态记 -7（结果未知），不再伪报普通失败。 */
     if ((j->target_touched != 0u) && (j->dst[0] != 0))
     {
-        (void)us_unlink_if_exists(j->dst);
+        if (us_unlink_target(j->dst) != 0)
+        {
+            out_unknown = 1;
+            g_db_svc_unknown++;
+        }
         j->target_touched = 0u;
     }
 
@@ -1515,6 +1712,7 @@ static void us_svc_fail(UsSvcJob* j, int rc)
     if (j->kind == US_SVC_K_CONTACTS) { s_nc = -1; }
     else if (j->kind == US_SVC_K_TASKS) { s_nt = -1; }
 
+    if (out_unknown != 0) { rc = -7; }
     j->result = rc;
     us_svc_result_add(j->job_id, rc);
     g_db_svc_last_fail_stage = fail_stage;
@@ -1604,14 +1802,29 @@ static int us_service_step(void)
     switch (j->stage)
     {
     case 0u:
-        if (us_slot_path(j->path, j->gen & 1u, j->dst, sizeof(j->dst)) != 0) { us_svc_fail(j, -4); break; }
-        j->crc = us_crc32((const char*)j->body, j->len);
-        j->hlen = us_make_hdr(j->hdr, sizeof(j->hdr), j->name, j->gen, j->crc, j->len);
-        if ((j->hlen == 0u) || (j->hlen >= US_HDR_MAX) ||
-            (fatfs_ensure_mounted() != 0) || (us_ensure_dir() != 0)) { us_svc_fail(j, -4); break; }
+        /* R10-01：stage 0 只做挂载/目录准备；代数与目标槽留到 stage 1 打开
+         * 前按“当前已提交代数”即时确定（同拍完成，不存在并发窗口）。 */
+        if ((fatfs_ensure_mounted() != 0) || (us_ensure_dir() != 0)) { us_svc_fail(j, -4); break; }
         j->stage = 1u;
         break;
     case 1u:
+    {
+        uint32_t base = 0u, cur = 0u;
+        if (us_gen_get(j->path, &base) == 0)
+        {
+            if (us_gen_rescan(j->path, j->name) != 0) { us_svc_fail(j, -4); break; }
+            (void)us_gen_get(j->path, &base);
+        }
+        j->gen = base + 1u;            /* 前序任务失败释放后，按真实已提交代数重排 */
+        j->crc = us_crc32((const char*)j->body, j->len);
+        j->hlen = us_make_hdr(j->hdr, sizeof(j->hdr), j->name, j->gen, j->crc, j->len);
+        if ((j->hlen == 0u) || (j->hlen >= US_HDR_MAX) ||
+            (us_slot_path(j->path, j->gen & 1u, j->dst, sizeof(j->dst)) != 0))
+        { us_svc_fail(j, -4); break; }
+        /* 硬保护：目标代数必须严格大于已提交代数且奇偶相反 ⇒ 绝不截断唯一有效槽 */
+        if ((us_gen_get(j->path, &cur) == 0) || (j->gen <= cur) ||
+            ((j->gen & 1u) == (cur & 1u)))
+        { us_svc_fail(j, -4); break; }
         fr = f_open(&s_svc_file, j->dst, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE));
         if (fr != FR_OK) { us_svc_fail(j, -4); break; }
         s_svc_open = 1u;
@@ -1621,6 +1834,7 @@ static int us_service_step(void)
         if ((fr != FR_OK) || (bw != (UINT)j->hlen)) { us_svc_fail(j, -4); break; }
         j->stage = 2u;
         break;
+    }
     case 2u:
         bw = 0u;
         fr = f_write(&s_svc_file, (const char*)j->body, (UINT)j->len, &bw);
@@ -1926,6 +2140,17 @@ static void us_stress_step(void)
     if (rc < 0) { g_db_stress_fail++; } /* 异步 API 成功返回 0 或下标(>=0) */
 }
 
+static int us_find_r10(void)
+{
+    int i;
+    contacts_ensure();
+    for (i = 0; i < s_nc; ++i)
+    {
+        if (strncmp(s_contacts[i].name, "R10", 3u) == 0) { return i; }
+    }
+    return -1;
+}
+
 void user_store_poll(void)
 {
     uint32_t m = g_db_test;
@@ -2137,6 +2362,7 @@ void user_store_poll(void)
         g_db_test_res[2] = (uint32_t)rcL;
         g_db_test_res[3] = (strstr(s_buf2, "v3-tui-1") != NULL) ? 1u : 0u;
         g_db_test_res[4] = (strstr(s_buf2, "v3-tui-2") != NULL) ? 1u : 0u;
+        g_db_test_res[5] = g_db_load_level;    /* R10-04：应为 US_LVL_DEGRADED(1) */
         us_remove_all_variants(path);
         break;
     }
@@ -2557,6 +2783,162 @@ void user_store_poll(void)
         g_db_test_res[5] = (strstr(s_buf2, "v3-msg") != NULL) ? 1u : 0u;
         (void)us_slot_path(path, 0u, slot, sizeof(slot));   /* gen8 偶数 → D0 */
         g_db_test_res[6] = ((f_stat(slot, &fi) == FR_OK) ? 1u : 0u);
+        us_remove_all_variants(path);
+        break;
+    }
+    case 40u:
+    {
+        /* R10：确保专用联系人「R10目标 / 13911120000」已提交（同步写） */
+        int idx, rc;
+        contacts_ensure();
+        idx = us_find_contact("R10目标");
+        if (idx >= 0) { rc = BoardContacts_Save(idx, "R10目标", "13911120000"); }
+        else          { rc = BoardContacts_Save(-1, "R10目标", "13911120000"); }
+        g_db_test_res[0] = (uint32_t)rc;
+        g_db_test_res[1] = (uint32_t)s_nc;
+        g_db_test_res[2] = (uint32_t)s_c_gen;
+        g_db_test_res[3] = g_db_load_level;
+        break;
+    }
+    case 41u:
+    {
+        /* R10-01/02：同一联系人连续三次修改入队（暂停队列），设队首 stage5 失败后自动暂停 */
+        int idx, r1 = -4, r2 = -4, r3 = -4;
+        uint32_t j1 = 0u, j2 = 0u, j3 = 0u;
+        if ((s_svc_count != 0u) || (g_db_svc_pause != 0u)) { g_db_test_res[7] = 0xEEEEu; break; }
+        contacts_ensure();
+        idx = us_find_contact("R10目标");
+        if (idx < 0) { g_db_test_res[7] = 0xDDDDu; break; }
+        g_db_svc_pause = 1u;
+        r1 = BoardContacts_SaveAsync(idx, "R10A", "13911120001"); j1 = g_db_svc_last_job;
+        r2 = BoardContacts_SaveAsync(idx, "R10B", "13911120002"); j2 = g_db_svc_last_job;
+        r3 = BoardContacts_SaveAsync(idx, "R10C", "13911120003"); j3 = g_db_svc_last_job;
+        g_db_svc_inject_stage = 5u;
+        g_db_svc_pause_on_fail = 1u;
+        g_db_svc_pause = 0u;
+        g_db_test_res[0] = (uint32_t)idx;
+        g_db_test_res[1] = j1;
+        g_db_test_res[2] = j2;
+        g_db_test_res[3] = j3;
+        g_db_test_res[4] = ((r1 == idx) && (r2 == idx) && (r3 == idx)) ? 1u : 0u;
+        break;
+    }
+    case 42u:
+    {
+        /* R10：绕过队列快照直接读盘，核对真实提交结果与两槽存在/有效位图 */
+        char nm[US_NAME_MAX], nb[US_NUM_MAX], sp[64];
+        FILINFO fi;
+        uint32_t exist = 0u, valid = 0u, pg = 0u, code = 0u;
+        int rc, k;
+        s_nc = -1;
+        contacts_load();
+        rc = BoardContacts_Get((int)g_db_test_arg, nm, (int)sizeof(nm), nb, (int)sizeof(nb));
+        if (rc == 0)
+        {
+            if ((strcmp(nm, "R10目标") == 0) && (strcmp(nb, "13911120000") == 0)) { code = 1u; }
+            else if ((strcmp(nm, "R10A") == 0) && (strcmp(nb, "13911120001") == 0)) { code = 2u; }
+            else if ((strcmp(nm, "R10B") == 0) && (strcmp(nb, "13911120002") == 0)) { code = 3u; }
+            else if ((strcmp(nm, "R10C") == 0) && (strcmp(nb, "13911120003") == 0)) { code = 4u; }
+            else if ((strcmp(nm, "R10X") == 0) && (strcmp(nb, "13911120009") == 0)) { code = 5u; }
+            else if ((strcmp(nm, "R10Y") == 0) && (strcmp(nb, "13911120010") == 0)) { code = 6u; }
+            else if ((strcmp(nm, "R10Z") == 0) && (strcmp(nb, "13911120011") == 0)) { code = 7u; }
+        }
+        for (k = 0; k < 2; ++k)
+        {
+            if (us_slot_path(US_CONTACTS_PATH, (uint32_t)k, sp, sizeof(sp)) != 0) { continue; }
+            if (f_stat(sp, &fi) == FR_OK) { exist |= (1u << k); }
+            if (us_probe(sp, US_CONTACTS_NAME, &pg) == US_ST_OK) { valid |= (1u << k); }
+        }
+        g_db_test_res[0] = (uint32_t)s_nc;
+        g_db_test_res[1] = code;
+        g_db_test_res[2] = (s_c_blocked != 0) ? 1u : 0u;
+        g_db_test_res[3] = g_db_status;
+        g_db_test_res[4] = g_db_load_level;
+        g_db_test_res[5] = (uint32_t)s_c_gen;
+        g_db_test_res[6] = exist;
+        g_db_test_res[7] = valid;
+        break;
+    }
+    case 43u:
+    {
+        /* R10：清理名字以 R10 开头的联系人（先读盘取真值再同步删除） */
+        int n = 0, k;
+        s_nc = -1;
+        contacts_load();
+        for (k = s_nc - 1; k >= 0; --k)
+        {
+            if (strncmp(s_contacts[k].name, "R10", 3u) == 0)
+            {
+                if (BoardContacts_Delete(k) == 0) { n++; }
+            }
+        }
+        g_db_test_res[0] = (uint32_t)n;
+        g_db_test_res[1] = (uint32_t)s_nc;
+        break;
+    }
+    case 44u:
+    {
+        /* R10：异步编辑 R10 联系人（arg=0→R10X/13911120009，1→R10Y/13911120010） */
+        int idx, rc = -2;
+        idx = us_find_r10();
+        if (idx >= 0)
+        {
+            if (g_db_test_arg == 0u) { rc = BoardContacts_SaveAsync(idx, "R10X", "13911120009"); }
+            else                     { rc = BoardContacts_SaveAsync(idx, "R10Y", "13911120010"); }
+            g_db_test_res[1] = g_db_svc_last_job;
+        }
+        g_db_test_res[0] = (uint32_t)rc;
+        break;
+    }
+    case 45u:
+    {
+        /* R10：同步写 R10Z/13911120011（用于删除失败的未知终态测试） */
+        int idx, rc = -2;
+        contacts_ensure();
+        idx = us_find_r10();
+        if (idx >= 0) { rc = BoardContacts_Save(idx, "R10Z", "13911120011"); }
+        g_db_test_res[0] = (uint32_t)rc;
+        g_db_test_res[1] = (uint32_t)idx;
+        g_db_test_res[2] = (uint32_t)s_c_gen;
+        break;
+    }
+    case 46u:
+    {
+        /* R10-04：双槽均损坏 + legacy v2 仍存在 → 回退旧版本并标记 US_LVL_LEGACY */
+        char path[40], hdr[64], body[32], sp[64];
+        static const char bad[] = "YMCHAT,3,9,DEADBEEF,4\nxxxx";
+        FIL  f;
+        UINT bw = 0;
+        int  rcL, k;
+        us_clean_copy(body, sizeof(body), "me\tlegacy-v2-old\n");
+        chat_path(path, (uint32_t)sizeof(path), "13900000067");
+        us_remove_all_variants(path);
+        if (fatfs_ensure_mounted() == 0)
+        {
+            snprintf(hdr, sizeof(hdr), "YMCHAT,2,7,%08lX,%lu\n",
+                     (unsigned long)us_crc32(body, us_slen(body)),
+                     (unsigned long)us_slen(body));
+            if (f_open(&f, path, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE)) == FR_OK)
+            {
+                (void)f_write(&f, hdr, (UINT)us_slen(hdr), &bw);
+                (void)f_write(&f, body, (UINT)us_slen(body), &bw);
+                (void)f_close(&f);
+            }
+            for (k = 0; k < 2; ++k)
+            {
+                if (us_slot_path(path, (uint32_t)k, sp, sizeof(sp)) != 0) { continue; }
+                if (f_open(&f, sp, (BYTE)(FA_CREATE_ALWAYS | FA_WRITE)) == FR_OK)
+                {
+                    (void)f_write(&f, bad, (UINT)(sizeof(bad) - 1u), &bw);
+                    (void)f_close(&f);
+                }
+            }
+        }
+        rcL = BoardChat_Load("13900000067", s_buf2, 256);
+        g_db_test_res[0] = (uint32_t)rcL;
+        g_db_test_res[1] = (strstr(s_buf2, "legacy-v2-old") != NULL) ? 1u : 0u;
+        g_db_test_res[2] = g_db_load_level;   /* 期望 US_LVL_LEGACY(2) */
+        g_db_test_res[3] = g_db_status;
         us_remove_all_variants(path);
         break;
     }

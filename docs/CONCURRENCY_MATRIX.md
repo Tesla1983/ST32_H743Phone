@@ -176,3 +176,25 @@ Storage Service 只改用户数据写路径；图库/BT/音频并发结论沿用
 | `storage_service_edge_check.py` | PASS：队列满回滚、stage5 失败后 done+2/fail+1、连续 3 条消息冷复位 |
 | `storage_service_check.py` | PASS：三事务 done=3/fail=0/ticks=18、回调 max 4.74 ms、单阶段 max 14.39 ms、冷复位保持 |
 | `storage_service_stress_check.py --count 500` | PASS：55.1 s / 9.08 事务/s / 零失败；P50 1~2 ms、P95 8~12 ms、P99 16~20 ms、max 60.3 ms；>16 ms 1.60%、>50 ms 0.03%；队列最深 4、最老等待 439 ms；冷复位数据一致并清理回基线 |
+
+## 11. R10 双槽事务正确性 / -7 未知终态 / 恢复等级 / v3 并发回归（bin `b84938ea…` / 1,734,792 B）
+
+| 用例 | 结果 |
+|---|---|
+| `r10_slot_tx_check.py` | PASS：连续双失败（A stage5 失败、B 再失败 → 盘上 baseline 完好、`exist=valid=1<<(G&1)`、未封锁；C 成功 gen=G+1、冷复位保持 R10C）；异步删除失败 → job=-7、`g_db_svc_unknown+1`、重载 R10X 后 R10Y 正常；同步删除失败 → -7、`g_db_unknown+1`、后续 gen 顺延；mode 46 legacy 救援 `lvl=2`、mode 13 降级 `lvl=1`、正常 `lvl=0`；清理回基线 |
+| `user_data_check.py` | PASS：正常读写/冷复位、stage1/2/3、坏目标槽忽略、高代槽损坏回退（`lvl=1`）、坏文件 -5、IO 封锁、legacy v2 迁移 `.D0` |
+| `bak_ioerr_check.py` | PASS：两槽均有效时 D0 IOERR → 整体 IOERR、两槽不删不改、封锁；撤销后恢复最高有效槽 |
+| `r9_storage_consistency_check.py` | PASS：队列满 -6、联系人/待办快照、11 个 before/after 注入全部回滚且不堵队列 |
+| `storage_service_edge_check.py` / `storage_service_check.py` | PASS：队列满回滚、stage5 失败后 done+2、连续 3 条消息冷复位全在；三事务 done=3/fail=0、回调 4.74 ms、单阶段 21.1 ms（WARN） |
+| `storage_service_stress_check.py --count 500` | PASS：500 事务 / 64.9 s（7.71 事务/s）/ 零失败；P50 1~2 ms、P95 12~16 ms、P99 40~50 ms、max 60.3 ms；>16 ms 4.70%、>50 ms 0.37%、>120 ms 0；stage3 f_sync 90/500 >16 ms、stage1 open 49/500（max 60.3 ms）；清理回基线 |
+| `r10_v3_concurrency_check.py` | PASS（两轮）：音乐 + 200 事务 v3 压力（23.4 s / 34.4 s）零失败、音频三类欠载增量 0、播放全程保持；录音+蓝牙 160×120 + 120 事务（24.3 s / 16.1 s）零失败、录音 rc=0/werr=0/hdr=1/fsize=44+bytes/cap 0、BT 57654 精确/imp_final=0/图库+1 |
+| `loop_concurrency_check.py --jpg --w 284 --h 230 --bt-w 160 --bt-h 120` | PASS：JPEG rc=0、BT 字节正确、图库 +2、音频三类欠载 0、触摸生效；WARN：BT 热路径 8 ms、`g_tick_ms_over20=20`、crc_bad+6 |
+| `rec_bt_concurrency.py --bt-w 226 --bt-h 154` | PASS：录音无错（write_max 26 ms）、BT 104774 精确、imp_final=0、图库 +1；crc_bad+5（重传兜住，WARN） |
+| `img_slice_check.py` / `jpeg_check.py` | PASS：BMP 26 切片/失配 0/去重 17；JPEG 240×180 误差 3.51、284×230 3.61、640×480 正确拒收 rc=7 |
+| `storage_audio_concurrency.py` | PASS：音乐 + 同步存储写；音频欠载增量 0、落盘 +5、重载一致、清理回基线 |
+| 宿主 / 语言键 / 尺寸 / 哈希 / 镜像 | 见最终交付记录（13/13、无缺键、FLASH 82.72%、heap0 37,176 B、板上 1,734,792 B 全量一致） |
+
+说明：本轮修复了评审 P0 的“失败后后续任务代数跳号截断唯一有效槽”风险；`g_bt_crc_bad`
+仍偶发 +2~+7（重传保证字节/导入正确，WARN）；一次三路并发片段曾出现 BT 字节多 9 B
+（rc=0、导入成功），已加“按声明总长截断/丢弃越界块 + `g_bt_over_total`”防护，最终
+固件复测精确匹配。

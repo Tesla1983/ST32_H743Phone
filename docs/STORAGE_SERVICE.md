@@ -242,3 +242,72 @@ v3 分阶段：stage3 `f_sync` 26/500 >16 ms（max 24.5 ms）；stage1 open+写�
 （含 1 次 60.3 ms 尖峰）；stage2 写正文 1/500；stage0/4/5 无超 16 ms 样本。
 说明：`f_sync` 与偶发 open 分配仍是长尾来源，但单事务不再支付 2 次 rename + 删 BAK
 等目录操作；后续若继续优化需针对 `f_sync`/open 分配策略，而非改名次数。
+
+## 10. R10 双槽事务正确性、未知终态与 v3 并发（2026-12-19）
+
+### 10.1 R10-01 执行时重排代数 + 硬保护（修复跳号截断）
+
+- 问题：v3 首版在入队时分配 `gen`，失败释放后不重排后续任务。A(gen=G+1) 失败、
+  B(gen=G+2) 仍会按 `G+2 & 1` 选中当前唯一有效槽（G 槽）并 `FA_CREATE_ALWAYS`
+  截断；B 再失败即两份有效数据全失。
+- 修复：路径级已提交代数缓存（6 项，SRAM2）+ `us_gen_rescan` 兜底；stage 0 只做
+  mount/mkdir；**stage 1 打开目标槽前**再取缓存 `base`，重设 `gen = base + 1`、
+  计算头/CRC、选槽，并硬校验（`gen > cur` 且奇偶与已提交槽相反）才允许
+  `f_open(CREATE_ALWAYS)`。同步 `us_write_tx` 同样把 `gen<=已提交` 纠正为 `已提交+1`。
+- 实测（`tools/r10_slot_tx_check.py`）：baseline gen=847（槽 D1）；A、B 连续两次
+  stage5 失败后 `exist=valid=0x2`、盘上 baseline 完好、未封锁；C 随后提交 gen=848
+  写 D0（另一槽），冷复位保持。
+
+### 10.2 R10-03 回滚删除检查与 -7 未知终态
+
+- `us_svc_fail` / `us_write_tx` 的撤销删除改为 `us_unlink_target()`：检查返回值，
+  `g_db_inj_unlink_fail>0` 注入一次删除失败。
+- 删除失败 → 终态 **-7**（结果未知），`g_db_svc_unknown` / `g_db_unknown` 计数；
+  `BoardStore_JobState()` 返回 -7；同步 API（联系人保存/删除、待办新增/勾选、聊天追加）
+  透传 -7。UI 的“保存失败”分支对 -7 同样提示失败（可重试/重启核对）。
+- 实测：异步 stage5 + 删除失败 → job=-7、`g_db_svc_unknown+1`；重载得到残留完整
+  新版本 R10X（gen=849），再提交 R10Y 成功 gen=850；同步目标槽 IOERR + 删除失败 →
+  返回 -7、`g_db_unknown+1`，重载 R10Z gen=851、后续 R10Y gen=852 成功。
+
+### 10.3 R10-04 加载恢复等级
+
+`g_db_load_level`：0 正常 v3 / 1 低代槽降级 / 2 legacy 旧版本救援 / 3 未知 / 4 空。
+实测：正常加载 0；mode 13 坏高代槽回退低代 `lvl=1`；mode 46 双槽损坏 + legacy v2
+有效 → 读出旧内容 `lvl=2` 且 `g_db_status=0`。
+
+### 10.4 最终固件压力复测与长尾归因（bin `b84938ea…` / 1,734,792 B）
+
+同脚本 500 事务（最终固件）：
+
+| 运行 | 用时 | 吞吐 | 失败 | P50 | P95 | P99 | max | >16 ms | >50 ms | >120 ms |
+|---|---:|---:|---:|---|---|---|---|---:|---:|---:|
+| R9-06 基线 | 55.1 s | 9.08/s | 0 | 1~2 ms | 8~12 ms | 16~20 ms | 60.3 ms | 1.60% | 0.03% | 0 |
+| R10 复测 1 | 58.2 s | 8.59/s | 0 | 1~2 ms | 16~20 ms | 40~50 ms | 80.6 ms | 5.60% | 0.83% | 0 |
+| R10 复测 2（最终固件） | 64.9 s | 7.71/s | 0 | 1~2 ms | 12~16 ms | 40~50 ms | 60.3 ms | 4.70% | 0.37% | 0 |
+
+- 零失败、冷复位数据一致、队列最深 4、最老等待 439~552 ms；三次之间差异主要来自
+  卡侧写抖动（同固件/同脚本），结论仍是：**v3 消除了 rename/unlink 结构成本，但
+  `f_sync`（stage3）与 `f_open(CREATE_ALWAYS)` 分配（stage1）仍受 microSD 介质/GC 影响**。
+- 本轮长尾：stage3 >16 ms 90/500（max 55.1 ms，>50 ms 9）；stage1 >16 ms 49/500
+  （max 60.3 ms，>50 ms 2）；stage2 2/500；stage0/4/5 全部 ≤2 ms。
+- 单阶段硬闸门仍 <100 ms，>16 ms 记 WARN；不改存储格式，后续长尾优化应先做
+  cluster/目录分配侧诊断或减少 `f_sync` 频率（需权衡崩溃语义）。
+
+### 10.5 v3 存储并发回归（R10-05/06，`tools/r10_v3_concurrency_check.py`）
+
+| 场景 | 结果 |
+|---|---|
+| 音乐 + 200 事务 v3 异步压力（两轮） | 23.4 s / 34.4 s，`done+200 fail+0 stress_fail=0`；`g_ao_under_dma/underrun/wav_underrun` 增量全 0；播放全程保持 |
+| 录音 + 蓝牙 160×120 + 120 事务 v3 压力（两轮） | 24.3 s / 16.1 s，零失败；录音 rc=0、werr=0、hdr=1、fsize==44+bytes、cap_lost/ovr=0；BT bytes 57654 精确、imp_final=0、图库 +1；`g_fault=0` |
+| 主循环并发（音乐+BMP/JPEG+触摸+BT） | PASS（音频三类欠载 0；JPEG 导入 rc=0；触摸生效；BT 字节正确）|
+| 录音 + 蓝牙 226×154（`rec_bt_concurrency.py`） | PASS（录音无错、BT 104774 精确、imp_final=0）|
+| 图像回归 | `img_slice_check` PASS（26 切片/失配 0/去重 17）；`jpeg_check` PASS |
+
+### 10.6 蓝牙字节计数异常与接收端保护
+
+- 一次三路并发片段（循环并发后紧接 `rec_bt`，同次上电）出现 `g_bt_bytes=104783`
+  （应为 104774，多 9 B），`rc=0`、图导入 `imp_final=0`、文件可解析；单独与最终
+  固件复跑均为精确 104774。属链路层偶发重复/越界块写入尾部。
+- 加固：`write_chunk()` 在 `s_total` 已知时对超出声明总长的字节/块**截断或丢弃**并
+  计 `g_bt_over_total`；`reset_session()` 清零 `g_bt_bytes`。不改变协议，
+  只保证文件大小严格等于声明长度。`g_bt_crc_bad` 仍偶发 +2~+7（重传兜住，WARN）。
