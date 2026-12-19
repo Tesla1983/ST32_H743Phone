@@ -122,6 +122,11 @@ static uint32_t s_t_gen = 0;
 static int s_c_blocked = 0;     /* 1=加载遇到 I/O 或校验失败，禁止覆盖 */
 static int s_t_blocked = 0;
 
+/* R9-01：同路径尚未落盘的最新正文快照（定义在 Storage Service 段）。
+ * 返回 1=有快照且已拷入 dst；0=队列中无该路径任务。 */
+static int us_svc_latest_body(const char* path, char* dst, uint32_t cap,
+                              uint32_t* out_len, uint32_t* out_gen);
+
 /* ===================== 小工具 ===================== */
 
 static uint32_t us_slen(const char* s)
@@ -792,9 +797,27 @@ static int contacts_store(void)
     return rc;
 }
 
+/* R9-01：缓存失效时优先从同路径待落盘最新快照恢复，避免读到旧盘后覆盖排队事务。 */
+static int contacts_snapshot(void)
+{
+    uint32_t len = 0u, gen = 0u;
+    if (us_svc_latest_body(US_CONTACTS_PATH, s_buf, US_BUF_MAX - 1u, &len, &gen) == 0)
+    {
+        return 0;
+    }
+    s_c_blocked = 0;
+    contacts_parse(s_buf, len);
+    s_c_gen = gen;
+    g_db_loads++;
+    return 1;
+}
+
 static void contacts_ensure(void)
 {
-    if (s_nc < 0) { contacts_load(); }
+    if (s_nc < 0)
+    {
+        if (contacts_snapshot() == 0) { contacts_load(); }
+    }
 }
 
 /* 若上次加载被封锁：保存前先重新加载/恢复一次。返回 0=可写。 */
@@ -803,7 +826,7 @@ static int contacts_unblock(void)
     if (s_c_blocked != 0)
     {
         s_nc = -1;
-        contacts_load();
+        contacts_ensure();
     }
     return (s_c_blocked == 0) ? 0 : -5;
 }
@@ -982,9 +1005,27 @@ static int tasks_store(void)
     return rc;
 }
 
+/* R9-01：同联系人待办同路径快照（与联系人同一规则）。 */
+static int tasks_snapshot(void)
+{
+    uint32_t len = 0u, gen = 0u;
+    if (us_svc_latest_body(US_TASKS_PATH, s_buf, US_BUF_MAX - 1u, &len, &gen) == 0)
+    {
+        return 0;
+    }
+    s_t_blocked = 0;
+    tasks_parse(s_buf, len);
+    s_t_gen = gen;
+    g_db_loads++;
+    return 1;
+}
+
 static void tasks_ensure(void)
 {
-    if (s_nt < 0) { tasks_load(); }
+    if (s_nt < 0)
+    {
+        if (tasks_snapshot() == 0) { tasks_load(); }
+    }
 }
 
 static int tasks_unblock(void)
@@ -992,7 +1033,7 @@ static int tasks_unblock(void)
     if (s_t_blocked != 0)
     {
         s_nt = -1;
-        tasks_load();
+        tasks_ensure();
     }
     return (s_t_blocked == 0) ? 0 : -5;
 }
@@ -1058,10 +1099,6 @@ int BoardTasks_Add(const char* text)
 
 /* ===================== 聊天记录 ===================== */
 
-/* 返回 1 并拷贝同路径尚未落盘的最新正文（由 Storage Service 队列定义在后面）。 */
-static int us_svc_latest_chat(const char* path, char* dst, uint32_t cap,
-                              uint32_t* out_len, uint32_t* out_gen);
-
 static void chat_path(char* out, uint32_t cap, const char* peer)
 {
     static const char pre[] = US_DIR "/CHAT_";
@@ -1100,7 +1137,7 @@ int BoardChat_Load(const char* peer, char* out, int n)
     if ((out == NULL) || (n <= 1)) { return -2; }
     out[0] = 0;
     chat_path(path, (uint32_t)sizeof(path), peer);
-    if (us_svc_latest_chat(path, s_buf, US_BUF_MAX, &len, &gen) != 0)
+    if (us_svc_latest_body(path, s_buf, US_BUF_MAX, &len, &gen) != 0)
     {
         st = US_ST_OK;                 /* 有待处理事务：读取最新内存快照，不触盘/恢复 */
     }
@@ -1210,12 +1247,24 @@ typedef struct
     uint8_t  moved_bak;
     uint8_t  removed_bak;
     int      result;
+    uint32_t job_id;        /* R9-04：事务编号（UI 查询状态） */
+    uint32_t t_enq_ms;      /* R9-07：入队时刻（HAL_GetTick），用于队列等待诊断 */
 } UsSvcJob;
 
 __attribute__((section(".bss_sram2"), aligned(8)))
 static UsSvcJob s_svc_jobs[US_SVC_QUEUE];
 __attribute__((section(".bss_sram2"), aligned(8)))
 static FIL s_svc_file;
+#define US_SVC_RESULT_RING 8u
+typedef struct
+{
+    uint32_t job_id;
+    int32_t  result;
+    uint8_t  valid;
+} UsSvcResult;
+__attribute__((section(".bss_sram2"), aligned(8)))
+static UsSvcResult s_svc_results[US_SVC_RESULT_RING];
+static uint8_t s_svc_res_next = 0u;
 static uint8_t s_svc_head = 0u, s_svc_count = 0u, s_svc_open = 0u;
 volatile uint32_t g_db_svc_ticks = 0;
 volatile uint32_t g_db_svc_done = 0;
@@ -1226,7 +1275,25 @@ volatile uint32_t g_db_svc_inject_stage = 0xFFFFFFFFu; /* 指定阶段强制失�
 volatile uint32_t g_db_svc_last_fail_stage = 0xFFFFFFFFu;
 volatile uint32_t g_db_svc_dropped = 0;
 volatile uint32_t g_db_svc_pause = 0;       /* 诊断：1=暂停推进（测试队列满） */
+volatile uint32_t g_db_svc_pause_on_fail = 0; /* R9 诊断：事务失败后自动暂停（确定性读取队列快照） */
+volatile uint32_t g_db_svc_pending = 0;       /* 当前队列任务数（每拍刷新，SWD 可读） */
 volatile uint32_t g_db_svc_clear_req = 0;   /* 诊断：1=丢弃队列并失效缓存 */
+volatile uint32_t g_db_svc_inject_after_stage = 0xFFFFFFFFu; /* 指定阶段成功后失败注入一次 */
+volatile uint32_t g_db_svc_last_job = 0;
+static   uint32_t s_svc_next_job = 0u;
+volatile uint32_t g_db_svc_oldest_wait_ms = 0;
+volatile uint32_t g_db_svc_oldest_wait_max_ms = 0;
+volatile uint32_t g_db_svc_queue_depth_max = 0;
+__attribute__((section(".bss_sram2"), aligned(8)))
+volatile uint32_t g_db_svc_hist[US_SVC_HIST_BUCKETS];
+__attribute__((section(".bss_sram2"), aligned(8)))
+volatile uint32_t g_db_svc_stage_hist[12][US_SVC_HIST_BUCKETS];
+volatile uint32_t g_db_stress_req = 0;
+volatile uint32_t g_db_stress_total = 0;
+volatile uint32_t g_db_stress_submitted = 0;
+volatile uint32_t g_db_stress_fail = 0;
+volatile uint32_t g_db_stress_active = 0;
+volatile uint32_t g_db_test_arg = 0;
 
 static int us_svc_submit(uint8_t kind, const char* path, const char* name,
                          const char* body, uint32_t len, uint32_t gen)
@@ -1252,6 +1319,10 @@ static int us_svc_submit(uint8_t kind, const char* path, const char* name,
     s_svc_jobs[slot].kind = kind;
     s_svc_jobs[slot].busy = 1u;
     s_svc_jobs[slot].result = -1;
+    s_svc_next_job++;
+    s_svc_jobs[slot].job_id = s_svc_next_job;
+    s_svc_jobs[slot].t_enq_ms = HAL_GetTick();
+    g_db_svc_last_job = s_svc_next_job;
     s_svc_count++;
     g_db_rc = 0u;
     return 0;
@@ -1281,7 +1352,9 @@ static uint32_t us_svc_next_gen(const char* path, uint32_t current)
     return g + 1u;
 }
 
-static int us_svc_latest_chat(const char* path, char* dst, uint32_t cap,
+/* R9-01：统一路径级最新快照（聊天/联系人/待办共用）。
+ * 返回 1 并拷贝同路径尚未落盘的最高代数正文；0=无待处理事务。 */
+static int us_svc_latest_body(const char* path, char* dst, uint32_t cap,
                               uint32_t* out_len, uint32_t* out_gen)
 {
     UsSvcJob* j = us_svc_find_latest(path);
@@ -1308,6 +1381,41 @@ static void us_svc_release_head(void)
     s_svc_count--;
 }
 
+static void us_svc_result_add(uint32_t job_id, int result)
+{
+    uint8_t k = s_svc_res_next;
+    s_svc_results[k].job_id = job_id;
+    s_svc_results[k].result = result;
+    s_svc_results[k].valid = 1u;
+    s_svc_res_next++;
+    if (s_svc_res_next >= US_SVC_RESULT_RING) { s_svc_res_next = 0u; }
+}
+
+uint32_t BoardStore_LastJob(void)
+{
+    return g_db_svc_last_job;
+}
+
+/* 0=排队/执行中，1=落盘校验通过，<0=失败（含 -4 事务失败、-2 未知/被淘汰）。 */
+int BoardStore_JobState(uint32_t job_id)
+{
+    uint32_t i;
+    if (job_id == 0u) { return -2; }
+    for (i = 0u; i < US_SVC_QUEUE; i++)
+    {
+        if ((s_svc_jobs[i].busy != 0u) && (s_svc_jobs[i].job_id == job_id)) { return 0; }
+    }
+    for (i = 0u; i < US_SVC_RESULT_RING; i++)
+    {
+        if ((s_svc_results[i].valid != 0u) && (s_svc_results[i].job_id == job_id))
+        {
+            int r = (int)s_svc_results[i].result;
+            return (r == 0) ? 1 : ((r < 0) ? r : -1);
+        }
+    }
+    return -2;
+}
+
 static void us_svc_fail(UsSvcJob* j, int rc)
 {
     uint32_t fail_stage = (uint32_t)j->stage;
@@ -1329,11 +1437,30 @@ static void us_svc_fail(UsSvcJob* j, int rc)
     else if (j->kind == US_SVC_K_TASKS) { s_nt = -1; }
 
     j->result = rc;
+    us_svc_result_add(j->job_id, rc);
     g_db_svc_last_fail_stage = fail_stage;
     g_db_rc = (uint32_t)FR_INT_ERR;
     g_db_svc_fail++;
     g_db_svc_dropped++;            /* 终态失败：释放槽位，后续任务继续 */
     us_svc_release_head();
+    if (g_db_svc_pause_on_fail != 0u)
+    {
+        g_db_svc_pause_on_fail = 0u;
+        g_db_svc_pause = 1u;
+    }
+}
+
+/* 阶段耗时直方图（上界阈值 us，16 桶）：用于长期压力下的 P50/P95/P99 估计。 */
+static void us_svc_hist_add(uint32_t st, uint32_t us)
+{
+    static const uint32_t bounds[US_SVC_HIST_BUCKETS] = {
+        250u, 500u, 1000u, 2000u, 4000u, 8000u, 12000u, 16000u,
+        20000u, 30000u, 40000u, 50000u, 80000u, 120000u, 250000u, 0xFFFFFFFFu
+    };
+    uint32_t k = 0u;
+    while ((k + 1u < US_SVC_HIST_BUCKETS) && (us > bounds[k])) { k++; }
+    g_db_svc_hist[k]++;
+    if (st < 12u) { g_db_svc_stage_hist[st][k]++; }
 }
 
 /* 每拍只推进一阶段；返回 1 = 本拍执行过 FatFs 阶段。 */
@@ -1342,7 +1469,7 @@ static int us_service_step(void)
     UsSvcJob* j;
     uint32_t t0, us;
     FRESULT fr;
-    int st;
+    int st, stage_idx;
     UINT bw = 0u;
     uint32_t pg = 0u;
 
@@ -1357,9 +1484,33 @@ static int us_service_step(void)
         s_nt = -1;                 /* 丢弃未落盘任务：内存缓存失效，下拍从盘重载 */
         return 0;
     }
+    /* R9-07：队列深度与最老事务等待时间（含排队 + 正在执行）。 */
+    if (s_svc_count != 0u)
+    {
+        uint32_t now_ms = HAL_GetTick();
+        uint32_t k2, depth = (uint32_t)s_svc_count, best = 0u;
+        if (depth > g_db_svc_queue_depth_max) { g_db_svc_queue_depth_max = depth; }
+        for (k2 = 0u; k2 < depth; ++k2)
+        {
+            UsSvcJob* q = &s_svc_jobs[((uint32_t)s_svc_head + k2) % US_SVC_QUEUE];
+            if (q->t_enq_ms != 0u)
+            {
+                uint32_t w = now_ms - q->t_enq_ms;
+                if (w > best) { best = w; }
+            }
+        }
+        g_db_svc_oldest_wait_ms = best;
+        if (best > g_db_svc_oldest_wait_max_ms) { g_db_svc_oldest_wait_max_ms = best; }
+    }
+    else
+    {
+        g_db_svc_oldest_wait_ms = 0u;
+    }
     if ((g_db_svc_pause != 0u) || (s_svc_count == 0u) || (s_svc_head >= US_SVC_QUEUE)) { return 0; }
     j = &s_svc_jobs[s_svc_head];
-    st = (int)j->stage;
+    stage_idx = (int)j->stage;
+    st = stage_idx;                 /* st 在 case 5/10 会被 us_probe() 结果覆盖，
+                                     * 阶段记账/注入必须用未被覆盖的 stage_idx */
     t0 = us_perf_now();
     g_db_svc_ticks++;
 
@@ -1457,6 +1608,7 @@ static int us_service_step(void)
         g_db_gen = j->gen;
         g_db_rc = 0u;
         j->result = 0;
+        us_svc_result_add(j->job_id, 0);
         g_db_svc_done++;
         us_svc_release_head();                /* 清零并释放槽位 */
         break;
@@ -1465,12 +1617,24 @@ static int us_service_step(void)
         break;
     }
 
+    /* R9-02：阶段“已执行但返回错误”注入——在成功推进后被强制判失败，
+     * 用于验证正式已改名 BAK / 新正式已替换后的回滚路径（st<=10 避免已释放槽位）。 */
+    if ((g_db_svc_inject_after_stage != 0xFFFFFFFFu) &&
+        (g_db_svc_inject_after_stage == (uint32_t)stage_idx) &&
+        (stage_idx >= 0) && (stage_idx <= 10))
+    {
+        g_db_svc_inject_after_stage = 0xFFFFFFFFu;
+        us_svc_fail(j, -4);
+        return 1;
+    }
+
     us = us_perf_us(t0);
     if (us > g_db_svc_max_stage_us) { g_db_svc_max_stage_us = us; }
-    if ((st >= 0) && (st < 12) && (us > g_db_svc_stage_max_us[st]))
+    if ((stage_idx >= 0) && (stage_idx < 12) && (us > g_db_svc_stage_max_us[stage_idx]))
     {
-        g_db_svc_stage_max_us[st] = us;
+        g_db_svc_stage_max_us[stage_idx] = us;
     }
+    us_svc_hist_add((uint32_t)stage_idx, us);
     return 1;
 }
 
@@ -1590,7 +1754,7 @@ int BoardChat_AppendAsync(const char* peer, const char* text)
     us_clean_copy(ct, sizeof(ct), text);
     if (ct[0] == 0) { g_db_rc = (uint32_t)FR_INVALID_PARAMETER; return -2; }
     chat_path(path, (uint32_t)sizeof(path), peer);
-    if (us_svc_latest_chat(path, s_buf, US_BUF_MAX, &blen, &gen) != 0)
+    if (us_svc_latest_body(path, s_buf, US_BUF_MAX, &blen, &gen) != 0)
     {
         st = US_ST_OK;               /* 同一会话已有待落盘事务：基于最新快照追加 */
     }
@@ -1621,7 +1785,7 @@ int BoardChat_AppendAsync(const char* peer, const char* text)
     s_buf2[k++] = '\n'; s_buf2[k] = 0; len = k;
     gen = us_svc_next_gen(path, gen);
     rc = us_svc_submit(US_SVC_K_CHAT, path, US_CHAT_NAME, s_buf2, len, gen);
-    return (rc == 0) ? 0 : -4;
+    return rc;   /* 0=已入队；-6=队列满；-4=正文构建失败 */
 }
 
 int user_store_job_pending(void)
@@ -1662,6 +1826,68 @@ static int us_find_contact(const char* name)
 #undef BoardTasks_AddAsync
 #undef BoardChat_AppendAsync
 
+/* ===================== R9-05 长期压力测试（SWD 触发的诊断模式） =====================
+ * 每拍最多提交一个事务（队列满则等下一拍），四类操作轮换：
+ * 联系人 0 编辑 / 聊天追加 / 待办勾选 / 联系人 1 编辑。
+ * 结果统计由 g_db_svc_done/fail 增量与 g_db_svc_hist 分桶给出。 */
+static void us_stress_step(void)
+{
+    uint32_t seq;
+    int rc = -4;
+
+    if (g_db_stress_active == 0u) { return; }
+    if (g_db_stress_submitted >= g_db_stress_total)
+    {
+        if (s_svc_count == 0u) { g_db_stress_active = 0u; }
+        return;
+    }
+    if (s_svc_count >= (uint8_t)US_SVC_QUEUE) { return; }
+
+    seq = g_db_stress_submitted;
+    switch (seq % 4u)
+    {
+    case 0u:
+    {
+        char nm[US_NAME_MAX], nmb[US_NUM_MAX], nb[US_NUM_MAX];
+        if (BoardContacts_Get(0, nm, (int)sizeof(nm), nmb, (int)sizeof(nmb)) == 0)
+        {
+            snprintf(nb, sizeof(nb), "139%08u", (unsigned)(seq % 100000000u));
+            rc = BoardContacts_SaveAsync(0, nm, nb);
+        }
+        break;
+    }
+    case 1u:
+    {
+        char msg[28];
+        snprintf(msg, sizeof(msg), "压力消息%u", (unsigned)seq);
+        rc = BoardChat_AppendAsync("13900002222", msg);
+        break;
+    }
+    case 2u:
+    {
+        int d = 0;
+        if (BoardTasks_Get(0, NULL, 0, &d) == 0)
+        {
+            rc = BoardTasks_SetDoneAsync(0, d ? 0 : 1);
+        }
+        break;
+    }
+    default:
+    {
+        char nm[US_NAME_MAX], nmb[US_NUM_MAX], nb[US_NUM_MAX];
+        if (BoardContacts_Get(1, nm, (int)sizeof(nm), nmb, (int)sizeof(nmb)) == 0)
+        {
+            snprintf(nb, sizeof(nb), "137%08u", (unsigned)(seq % 100000000u));
+            rc = BoardContacts_SaveAsync(1, nm, nb);
+        }
+        break;
+    }
+    }
+    if (rc == -6) { return; }          /* 队列满：下一拍重试，不推进计数 */
+    g_db_stress_submitted++;
+    if (rc < 0) { g_db_stress_fail++; } /* 异步 API 成功返回 0 或下标(>=0) */
+}
+
 void user_store_poll(void)
 {
     uint32_t m = g_db_test;
@@ -1669,6 +1895,8 @@ void user_store_poll(void)
     int      rc;
 
     (void)us_service_step();        /* Storage Service：每拍最多推进一个 FatFs 阶段 */
+    us_stress_step();               /* R9-05 压力测试进行中时每拍提交下一个事务 */
+    g_db_svc_pending = (uint32_t)s_svc_count;
     if (m == 0u) { return; }
     g_db_test = 0u;
     for (i = 0u; i < 8u; ++i) { g_db_test_res[i] = 0u; }
@@ -2047,6 +2275,228 @@ void user_store_poll(void)
         g_db_test_res[2] = (strstr(s_buf2, "连续消息二") != NULL) ? 1u : 0u;
         g_db_test_res[3] = (strstr(s_buf2, "连续消息三") != NULL) ? 1u : 0u;
         break;
+    case 25u:
+    {
+        /* R9-02：用 g_db_test_arg 生成新号码编辑联系人 0；res[0]=rc res[1]=job_id */
+        char nm[US_NAME_MAX], nb[US_NUM_MAX];
+        int idx = -4;
+        uint32_t jid = 0u;
+        if (BoardContacts_Get(0, nm, (int)sizeof(nm), nb, (int)sizeof(nb)) == 0)
+        {
+            snprintf(nb, sizeof(nb), "139%08u", (unsigned)(g_db_test_arg % 100000000u));
+            idx = BoardContacts_SaveAsync(0, nm, nb);
+            jid = g_db_svc_last_job;
+        }
+        g_db_test_res[0] = (uint32_t)idx;
+        g_db_test_res[1] = (idx == 0) ? jid : 0u;
+        break;
+    }
+    case 26u:
+    {
+        /* 读联系人 0：res[0]=号码以139开头 res[1]=后8位 res[2]=条数 res[3]=封锁状态 */
+        char nm[US_NAME_MAX], nb[US_NUM_MAX];
+        uint32_t ok = 0u, v = 0u;
+        int r = BoardContacts_Get(0, nm, (int)sizeof(nm), nb, (int)sizeof(nb));
+        if ((r == 0) && (nb[0] == '1') && (nb[1] == '3') && (us_slen(nb) == 11u))
+        {
+            ok = 1u;
+            for (i = 3u; i < 11u; ++i)
+            {
+                if ((nb[i] < '0') || (nb[i] > '9')) { ok = 0u; break; }
+                v = v * 10u + (uint32_t)(nb[i] - '0');
+            }
+        }
+        g_db_test_res[0] = ok;
+        g_db_test_res[1] = v;
+        g_db_test_res[2] = (uint32_t)BoardContacts_Count();
+        g_db_test_res[3] = (s_c_blocked != 0) ? US_ST_IOERR : g_db_status;
+        break;
+    }
+    case 27u:
+        /* 查询 job 状态：g_db_test_arg=job_id；res[0]=状态 res[1]=LastJob */
+        g_db_test_res[0] = (uint32_t)BoardStore_JobState(g_db_test_arg);
+        g_db_test_res[1] = BoardStore_LastJob();
+        break;
+    case 28u:
+        g_db_stress_total = g_db_stress_req;
+        g_db_stress_submitted = 0u;
+        g_db_stress_fail = 0u;
+        g_db_stress_active = (g_db_stress_total != 0u) ? 1u : 0u;
+        g_db_test_res[0] = g_db_stress_total;
+        break;
+    case 30u:
+    {
+        /* R9 联系人连续修改三次：暂停队列提交，设队首 stage5 失败后恢复服务。
+         * res[0]=idx res[1..3]=三个 job 号 res[4]=末次状态 res[7]=前置错误(0xEEEE=队列非空) */
+        uint32_t j1 = 0u, j2 = 0u, j3 = 0u;
+        int idx = -4, r1 = -4, r2 = -4, r3 = -4;
+        if ((s_svc_count != 0u) || (g_db_svc_pause != 0u)) { g_db_test_res[7] = 0xEEEEu; break; }
+        g_db_svc_pause = 1u;
+        (void)BoardContacts_Count();
+        if (s_nc < (int)US_MAX_CONTACTS)
+        {
+            r1 = BoardContacts_SaveAsync(-1, "R9快照1", "13911110001");
+            j1 = g_db_svc_last_job;
+            if (r1 >= 0)
+            {
+                idx = r1;
+                r2 = BoardContacts_SaveAsync(idx, "R9快照2", "13911110002");
+                j2 = g_db_svc_last_job;
+                r3 = BoardContacts_SaveAsync(idx, "R9快照3", "13911110003");
+                j3 = g_db_svc_last_job;
+                g_db_svc_inject_stage = 5u;
+                g_db_svc_pause_on_fail = 1u;   /* 队首失败后固件自动暂停，脚本可确定性读快照 */
+            }
+        }
+        g_db_svc_pause = 0u;
+        g_db_test_res[0] = (uint32_t)idx;
+        g_db_test_res[1] = (r1 >= 0) ? j1 : 0u;
+        g_db_test_res[2] = (r2 >= 0) ? j2 : 0u;
+        g_db_test_res[3] = (r3 >= 0) ? j3 : 0u;
+        g_db_test_res[4] = (r1 >= 0 && r2 >= 0 && r3 >= 0) ? 1u : 0u;
+        break;
+    }
+    case 31u:
+    {
+        /* 校验联系人 idx=g_db_test_arg 是否 R9快照3 / 13911110003（读接口须优先返回队列快照） */
+        char nm[US_NAME_MAX], nb[US_NUM_MAX];
+        int r = BoardContacts_Get((int)g_db_test_arg, nm, (int)sizeof(nm), nb, (int)sizeof(nb));
+        g_db_test_res[0] = (uint32_t)BoardContacts_Count();
+        g_db_test_res[1] = (r == 0 && strcmp(nm, "R9快照3") == 0) ? 1u : 0u;
+        g_db_test_res[2] = (r == 0 && strcmp(nb, "13911110003") == 0) ? 1u : 0u;
+        break;
+    }
+    case 32u:
+    {
+        /* 清理 R9 联系人（名字以 R9 开头） */
+        int n = 0, k;
+        (void)BoardContacts_Count();
+        for (k = s_nc - 1; k >= 0; --k)
+        {
+            if (strncmp(s_contacts[k].name, "R9", 2) == 0)
+            {
+                if (BoardContacts_DeleteAsync(k) == 0) { n++; }
+            }
+        }
+        g_db_test_res[0] = (uint32_t)n;
+        break;
+    }
+    case 33u:
+    {
+        /* R9 待办连续两次提交：暂停队列，添加 R9待办 再勾选，设队首 stage5 失败 */
+        int idx = -4, r1 = -4, r2 = -4;
+        uint32_t jl = 0u;
+        if ((s_svc_count != 0u) || (g_db_svc_pause != 0u)) { g_db_test_res[7] = 0xEEEEu; break; }
+        g_db_svc_pause = 1u;
+        (void)BoardTasks_Count();
+        if (s_nt < (int)US_MAX_TASKS)
+        {
+            r1 = BoardTasks_AddAsync("R9待办");
+            jl = g_db_svc_last_job;
+            if (r1 >= 0)
+            {
+                idx = r1;
+                r2 = BoardTasks_SetDoneAsync(r1, 1);
+                jl = g_db_svc_last_job;
+                g_db_svc_inject_stage = 5u;
+                g_db_svc_pause_on_fail = 1u;
+            }
+        }
+        g_db_svc_pause = 0u;
+        g_db_test_res[0] = (uint32_t)idx;
+        g_db_test_res[1] = (uint32_t)r1;
+        g_db_test_res[2] = (uint32_t)r2;
+        g_db_test_res[3] = (r1 >= 0 && r2 == 0) ? jl : 0u;
+        g_db_test_res[4] = (r1 >= 0 && r2 == 0) ? 1u : 0u;
+        break;
+    }
+    case 34u:
+    {
+        /* 校验待办 idx=g_db_test_arg 是否 R9待办且 done=1 */
+        char tx[US_TASK_MAX];
+        int done = 0, r;
+        g_db_test_res[0] = (uint32_t)BoardTasks_Count();
+        r = BoardTasks_Get((int)g_db_test_arg, tx, (int)sizeof(tx), &done);
+        g_db_test_res[1] = (r == 0 && strcmp(tx, "R9待办") == 0) ? 1u : 0u;
+        g_db_test_res[2] = (r == 0 && done != 0) ? 1u : 0u;
+        break;
+    }
+    case 35u:
+    {
+        /* 清理 R9 待办（文本以 R9 开头） */
+        int n = 0, k, i2;
+        uint32_t len = 0u;
+        (void)BoardTasks_Count();
+        for (k = s_nt - 1; k >= 0; --k)
+        {
+            if (strncmp(s_tasks[k].text, "R9", 2) == 0)
+            {
+                for (i2 = k; i2 + 1 < s_nt; ++i2) { s_tasks[i2] = s_tasks[i2 + 1]; }
+                s_nt--;
+                n++;
+            }
+        }
+        if ((n > 0) && (us_tasks_body(s_buf2, &len) == 0))
+        {
+            (void)us_svc_submit(US_SVC_K_TASKS, US_TASKS_PATH, US_TASKS_NAME, s_buf2, len,
+                                us_svc_next_gen(US_TASKS_PATH, s_t_gen));
+        }
+        g_db_test_res[0] = (uint32_t)n;
+        break;
+    }
+    case 36u:
+        g_db_test_res[0] = g_db_svc_oldest_wait_max_ms;
+        g_db_test_res[1] = g_db_svc_queue_depth_max;
+        g_db_test_res[2] = g_db_svc_max_stage_us;
+        g_db_test_res[3] = g_db_svc_done;
+        g_db_test_res[4] = g_db_svc_fail;
+        g_db_test_res[5] = g_db_stress_submitted;
+        break;
+    case 37u:
+    {
+        /* R9-04：队列满时聊天追加也必须返回 -6（错误码统一），随后丢弃队列 */
+        int i2, rc;
+        if (g_db_svc_pause != 0u) { g_db_test_res[7] = 0xEEEEu; break; }
+        g_db_svc_pause = 1u;
+        for (i2 = 0; i2 < 4; ++i2)
+        {
+            int r = BoardChat_AppendAsync("13900056791", "qfill");
+            if (i2 == 0) { g_db_test_res[1] = (uint32_t)r; }
+            if (r != 0) { g_db_test_res[2] = (uint32_t)r; }
+        }
+        rc = BoardChat_AppendAsync("13900056791", "qoverflow");
+        g_db_test_res[0] = (uint32_t)rc;
+        g_db_svc_clear_req = 1u;
+        g_db_svc_pause = 0u;
+        break;
+    }
+    case 38u:
+    {
+        /* R9-05：压力测试数据清理（会话 13900002222、联系人 0/1 号码、待办 0 勾选复位） */
+        char path[40], t[64], nm[US_NAME_MAX], nb[US_NUM_MAX];
+        uint32_t n = 0u;
+        chat_path(path, (uint32_t)sizeof(path), "13900002222");
+        if (fatfs_ensure_mounted() == 0)
+        {
+            (void)f_unlink(path);
+            if (us_derived(path, ".TMP", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
+            if (us_derived(path, ".BAK", t, sizeof(t)) == 0) { (void)us_unlink_if_exists(t); }
+            n = 1u;
+        }
+        (void)BoardContacts_Count();
+        if ((s_nc > 0) && (BoardContacts_Get(0, nm, (int)sizeof(nm), nb, (int)sizeof(nb)) == 0))
+        {
+            (void)BoardContacts_SaveAsync(0, nm, "13800000001");
+        }
+        if ((s_nc > 1) && (BoardContacts_Get(1, nm, (int)sizeof(nm), nb, (int)sizeof(nb)) == 0))
+        {
+            (void)BoardContacts_SaveAsync(1, nm, "13800000002");
+        }
+        (void)BoardTasks_Count();
+        if (s_nt > 0) { (void)BoardTasks_SetDoneAsync(0, 0); }
+        g_db_test_res[0] = n;
+        break;
+    }
     default:
         g_db_test_res[0] = 0xFFFFFFFFu;
         break;

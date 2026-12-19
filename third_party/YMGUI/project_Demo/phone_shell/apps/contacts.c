@@ -32,6 +32,7 @@ typedef struct
 	int   page;
 	int   sel;          /* 当前选中联系人的真实下标；-1=未选 */
 	int   editing;      /* -1=列表页；-2=新增；>=0=编辑该下标 */
+	uint32_t save_job;  /* R9-04：待确认落盘的异步事务编号（0=无） */
 } AppState;
 static AppState state;
 
@@ -253,7 +254,9 @@ static void form_save(GYOBJ obj)
 	if (idx < 0)
 	{
 		char st[96];
-		snprintf(st, sizeof(st), "保存失败 rc=%d（姓名/号码不能为空）", idx);
+		if (idx == -6) snprintf(st, sizeof(st), "保存失败 · 存储队列已满（rc=%d）", idx);
+		else if (idx == -5) snprintf(st, sizeof(st), "保存失败 · 卡存储异常（rc=%d）", idx);
+		else snprintf(st, sizeof(st), "保存失败 rc=%d（姓名/号码不能为空）", idx);
 		PhoneUI_text_set(state.form_status, st);
 		return;
 	}
@@ -264,6 +267,13 @@ static void form_save(GYOBJ obj)
 	state.page = idx / C_ROWS;
 	update_rows();
 	update_selected_label();
+	state.save_job = BoardStore_LastJob();
+	if (BoardStore_JobState(state.save_job) > 0)
+	{
+		PhoneUI_text_set(state.selected, "已保存到本机");
+		state.save_job = 0u;
+	}
+	else PhoneUI_text_set(state.selected, "正在保存联系人…");
 }
 
 static void form_del(GYOBJ obj)
@@ -277,8 +287,9 @@ static void form_del(GYOBJ obj)
 	int rc = BoardContacts_DeleteAsync(state.editing);
 	if (rc < 0)
 	{
-		char st[48];
-		snprintf(st, sizeof(st), "删除失败 rc=%d", rc);
+		char st[64];
+		if (rc == -6) snprintf(st, sizeof(st), "删除失败 · 存储队列已满（rc=%d）", rc);
+		else snprintf(st, sizeof(st), "删除失败 rc=%d", rc);
 		PhoneUI_text_set(state.form_status, st);
 		return;
 	}
@@ -287,6 +298,13 @@ static void form_del(GYOBJ obj)
 	reload_contacts();
 	state.sel = -1;
 	update_selected_label();
+	state.save_job = BoardStore_LastJob();
+	if (BoardStore_JobState(state.save_job) > 0)
+	{
+		PhoneUI_text_set(state.selected, "删除已保存到本机");
+		state.save_job = 0u;
+	}
+	else PhoneUI_text_set(state.selected, "正在删除联系人…");
 }
 
 static void form_back(GYOBJ obj)
@@ -325,6 +343,16 @@ static void app_create(GYOBJ view)
 
 	reload_contacts();
 	update_selected_label();
+}
+
+static void app_tick(uint32 elapsed)
+{
+	(void)elapsed;
+	if (state.save_job == 0u) return;
+	int st = BoardStore_JobState(state.save_job);
+	if (st == 0) return;
+	PhoneUI_text_set(state.selected, st > 0 ? "已保存到本机" : "保存失败 · 卡不可写或队列已满");
+	state.save_job = 0u;
 }
 
 static void app_destroy(void)
@@ -370,4 +398,4 @@ static intptr_t app_inspect(const char* name, int index)
 }
 
 const PhoneApp PhoneApp_contacts = {
-	.key = "contacts", .title = "通讯录", .color = RGB(68, 132, 198), .icon = ICON_CONTACTS, .create = app_create, .inspect = app_inspect, .destroy = app_destroy};
+	.key = "contacts", .title = "通讯录", .color = RGB(68, 132, 198), .icon = ICON_CONTACTS, .create = app_create, .inspect = app_inspect, .tick = app_tick, .destroy = app_destroy};

@@ -133,6 +133,11 @@ extern volatile uint32_t g_qspi_sus_defer_cnt;   /* 固件/QSPI 层因写忙拒�
 extern volatile uint32_t g_qspi_sus_inject;      /* 诊断注入位（见 qspi_port.c） */
 extern volatile uint32_t g_qspi_fault_latch;     /* 1=状态未知，禁止 mmap，主循环受控复位 */
 extern volatile uint32_t g_qspi_fault_at_ms;     /* 故障锁存时刻 */
+extern volatile uint32_t g_qspi_fault_reason;    /* 首次锁存原因码（0x10 启动校验/0x11 字库/0x12 清库/0x20 mmap进/0x21 mmap退/0x26 rc38/其他=探测rc） */
+
+/* R9-03：统一故障锁存接口。任何 XIP 映射/校验失败都走这里：
+ * 置 g_qspi_fault_latch + 记录首次原因 + 尽量退出映射，主循环随即停止所有 XIP 相关服务。 */
+void qspi_fault_set(uint32_t reason);
 extern volatile uint32_t g_qspi_boot_sus_cnt;    /* 启动发现 Flash 遗留擦除挂起次数 */
 extern volatile uint32_t g_qspi_boot_sus_rc;     /* 启动恢复结果（0=OK） */
 

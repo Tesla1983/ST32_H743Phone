@@ -145,6 +145,7 @@ volatile uint32_t g_qspi_sus_defer_cnt  = 0; /* 因写路径忙而延迟消费�
 volatile uint32_t g_qspi_sus_inject     = 0; /* 诊断注入位：bit8=enter_mmap失败 bit9=Resume失败 bit10=状态读失败 bit11=exit_mmap失败 bit12=BUSY不清 */
 volatile uint32_t g_qspi_fault_latch    = 0; /* 1=芯片状态未知，拒绝 mmap 并请求受控复位 */
 volatile uint32_t g_qspi_fault_at_ms    = 0; /* 故障锁存时刻（HAL_GetTick） */
+volatile uint32_t g_qspi_fault_reason   = 0; /* 首次锁存原因码（见 qspi_port.h） */
 volatile uint32_t g_qspi_boot_sus_cnt   = 0; /* 启动时发现 Flash 遗留 SUS=1 的次数 */
 volatile uint32_t g_qspi_boot_sus_rc    = 0; /* 0=未发现/恢复成功；>0=恢复失败 */
 volatile uint32_t g_qspi_ab_windows = 0;     /* 分时 Resume 窗口数 */
@@ -464,8 +465,39 @@ static uint16_t qspi_read_id90(void)
 
 /* ===================== indirect 读写（对外）===================== */
 
+/* 置锁存但绝不再调用可能失败的总线操作（供 exit_mmap 超时自身使用，避免递归）。 */
+static void qspi_latch_raw(uint32_t reason)
+{
+    if (g_qspi_fault_latch == 0u)
+    {
+        g_qspi_fault_reason = reason;
+        g_qspi_fault_at_ms  = HAL_GetTick();
+        g_qspi_fault_latch  = 1u;
+    }
+}
+
+/* R9-03：统一故障入口。首次置位记原因；尝试退出映射（失败关闭，若退出本身
+ * 超时由 qspi_latch_raw 保底，且不覆盖调用方的首次原因）。 */
+void qspi_fault_set(uint32_t reason)
+{
+    uint32_t first = 0u;
+    if (g_qspi_fault_latch == 0u)
+    {
+        first = 1u;
+        g_qspi_fault_reason = reason;
+        g_qspi_fault_at_ms  = HAL_GetTick();
+        g_qspi_fault_latch  = 1u;
+    }
+    if (s_in_mmap != 0u)
+    {
+        (void)qspi_exit_mmap();
+    }
+    if (first != 0u) { g_qspi_fault_reason = reason; }
+}
+
 static int qspi_ensure_indirect(void)
 {
+    if (g_qspi_fault_latch != 0u) { return QSPI_ERR_STATE; }
     if (s_in_mmap != 0u)
     {
         return qspi_exit_mmap();
@@ -808,8 +840,7 @@ static void qspi_sus_finish(void)
     if (qspi_exit_mmap() != QSPI_OK)
     {
         qspi_sus_record_cleanup_error(18u);
-        g_qspi_fault_latch = 1u;
-        g_qspi_fault_at_ms = HAL_GetTick();
+        qspi_latch_raw(18u);
         return;
     }
 
@@ -876,8 +907,7 @@ static void qspi_sus_finish(void)
         g_qspi_sus_final_sus  = 0xFFu;
         g_qspi_sus_final_busy = 0xFFu;
         g_qspi_sus_rc = 39u;   /* 失败关闭是最终结论，覆盖中间清理错误 */
-        g_qspi_fault_latch = 1u;
-        g_qspi_fault_at_ms = HAL_GetTick();
+        qspi_fault_set(39u);
         return;
     }
 
@@ -885,8 +915,7 @@ static void qspi_sus_finish(void)
     {
         /* Flash 已安全但控制器映射未恢复：同样属于不可继续 XIP 的故障。 */
         qspi_sus_record_cleanup_error(38u);
-        g_qspi_fault_latch = 1u;
-        g_qspi_fault_at_ms = HAL_GetTick();
+        qspi_fault_set(38u);
     }
 }
 
@@ -1273,6 +1302,7 @@ int qspi_exit_mmap(void)
     {
         if (--guard == 0u)
         {
+            qspi_latch_raw(0x21u);      /* 无法退出映射 = 控制器状态不可确认 → 失败关闭 */
             return QSPI_ERR_COMM;
         }
     }
@@ -1285,6 +1315,7 @@ int qspi_enter_mmap(void)
 {
     uint32_t guard = WAIT_FAST_LOOPS;
 
+    if (g_qspi_fault_latch != 0u) { return QSPI_ERR_STATE; }  /* 故障锁存后禁止重新进入 XIP */
     if (s_in_mmap != 0u)
     {
         return QSPI_OK;
@@ -1298,6 +1329,7 @@ int qspi_enter_mmap(void)
     {
         if (--guard == 0u)
         {
+            qspi_latch_raw(0x20u);      /* 无法进入映射：任何业务都不得再访问 XIP */
             return QSPI_ERR_COMM;
         }
     }

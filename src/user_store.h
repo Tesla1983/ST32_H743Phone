@@ -86,16 +86,41 @@ int  BoardTasks_SetDoneAsync(int i, int done);
 int  BoardTasks_AddAsync(const char* text);
 int  BoardChat_AppendAsync(const char* peer, const char* text);
 int  user_store_job_pending(void);
+
+/* R9-04：事务提交状态（UI 区分“保存中 / 已保存 / 保存失败”）。
+ *   BoardStore_LastJob()       最近一次成功入队的事务编号（0=尚未提交）
+ *   BoardStore_JobState(job)   0=排队/执行中；>0=已落盘校验通过；<0=失败；-2=未知/已淘汰 */
+uint32_t BoardStore_LastJob(void);
+int      BoardStore_JobState(uint32_t job_id);
+
 extern volatile uint32_t g_db_svc_ticks;   /* 服务推进过的阶段数 */
 extern volatile uint32_t g_db_svc_done;    /* 完成的事务数 */
 extern volatile uint32_t g_db_svc_fail;    /* 失败的事务数 */
 extern volatile uint32_t g_db_svc_max_stage_us; /* 单阶段最大耗时（us） */
 extern volatile uint32_t g_db_svc_stage_max_us[12]; /* 各阶段最大耗时（us） */
-extern volatile uint32_t g_db_svc_inject_stage; /* 指定阶段失败注入一次；0xFFFFFFFF=关 */
+extern volatile uint32_t g_db_svc_inject_stage; /* 指定阶段执行前失败注入一次；0xFFFFFFFF=关 */
+extern volatile uint32_t g_db_svc_inject_after_stage; /* 指定阶段成功后失败注入一次（验证已改名的回滚）；0xFFFFFFFF=关 */
 extern volatile uint32_t g_db_svc_last_fail_stage;
 extern volatile uint32_t g_db_svc_dropped;      /* 失败后已释放的槽位数 */
 extern volatile uint32_t g_db_svc_pause;        /* 诊断：暂停服务推进 */
+extern volatile uint32_t g_db_svc_pause_on_fail; /* R9 诊断：事务失败后自动暂停 */
+extern volatile uint32_t g_db_svc_pending;      /* 当前队列任务数（每拍刷新） */
 extern volatile uint32_t g_db_svc_clear_req;    /* 诊断：清空队列并失效缓存 */
+extern volatile uint32_t g_db_svc_last_job;     /* 最近提交事务编号 */
+extern volatile uint32_t g_db_svc_oldest_wait_ms;     /* 当前队列中最老事务已等待 ms */
+extern volatile uint32_t g_db_svc_oldest_wait_max_ms; /* 观测到的最大等待 ms */
+extern volatile uint32_t g_db_svc_queue_depth_max;    /* 观测到的最大队列深度 */
+#define US_SVC_HIST_BUCKETS 16
+extern volatile uint32_t g_db_svc_hist[US_SVC_HIST_BUCKETS];            /* 全部阶段耗时直方图 */
+extern volatile uint32_t g_db_svc_stage_hist[12][US_SVC_HIST_BUCKETS];  /* 分阶段耗时直方图 */
+
+/* R9-05：microSD 长期压力测试（SWD 写 g_db_stress_req=N 后触发 g_db_test=28） */
+extern volatile uint32_t g_db_stress_req;
+extern volatile uint32_t g_db_stress_total;
+extern volatile uint32_t g_db_stress_submitted;
+extern volatile uint32_t g_db_stress_fail;
+extern volatile uint32_t g_db_stress_active;
+extern volatile uint32_t g_db_test_arg;    /* 验收钩子参数（模式 25/26/27 等） */
 
 /* ---- 验收钩子（SWD 写 g_db_test 触发，下一拍执行完自动清 0）----
  * 用途：板上没有 PC 读卡器，验收脚本用这一组命令写/重载/清理测试数据：
@@ -126,6 +151,17 @@ extern volatile uint32_t g_db_svc_clear_req;    /* 诊断：清空队列并失�
  *  22 = R8 队列满回滚：填满 4 槽后尝试联系人编辑/删除与待办新增/勾选，再丢弃队列
  *  23 = 同一会话连续异步追加 3 条并立即读内存快照
  *  24 = 复位后复核 3 条连续消息全部落盘
+ *  25 = 用 g_db_test_arg 生成号码编辑联系人0；res[0]=rc res[1]=job_id
+ *  26 = 读联系人0：res[0]=号码以139开头 res[1]=后8位数值 res[2]=联系人条数 res[3]=加载状态
+ *  27 = 查询 job 状态：g_db_test_arg=job_id；res[0]=BoardStore_JobState res[1]=LastJob
+ *  28 = 启动压力测试：g_db_stress_req=事务总数（状态见 g_db_stress_*）
+ *  30 = R9 联系人连续修改三次（暂停队列提交，注入队首 stage5 后恢复）；res[0]=idx res[1..3]=三个job号 res[4]=末次状态
+ *  31 = 校验联系人 idx=g_db_test_arg 是否 R9快照3/13911110003；res[0]=Count res[1]=名匹配 res[2]=号匹配 res[3]=当前状态
+ *  32 = 清理 R9 联系人（名字以 R9 开头），res[0]=删除个数
+ *  33 = R9 待办连续两次提交（暂停队列）；res[0]=idx res[1..2]=提交返回 res[3]=末次job res[4]=末次状态
+ *  34 = 校验待办 idx=g_db_test_arg 是否“R9待办”；res[0]=Count res[1]=存在 res[2]=done res[3]=当前状态
+ *  35 = 清理 R9 待办（文本以 R9 开头），res[0]=删除个数
+ *  36 = 队列/压力诊断快照：res[0]=oldest_wait_max_ms res[1]=queue_depth_max res[2]=stage_max_us res[3]=done res[4]=fail res[5]=submitted
  * 这些钩子只在 g_db_test 非 0 时执行，常态零行为。 */
 extern volatile uint32_t g_db_test;
 extern volatile uint32_t g_db_test_res[8];

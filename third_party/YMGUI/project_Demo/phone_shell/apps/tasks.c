@@ -24,6 +24,7 @@ typedef struct
 	GYOBJ task_boxes[TASK_MAX], task_add_button, task_progress, task_summary, task_input;
 	char  task_text[TASK_MAX][40];
 	int   task_count;
+	uint32_t save_job;  /* R9-04：待确认落盘的异步事务编号（0=无） */
 } AppState;
 static AppState state;
 
@@ -82,12 +83,21 @@ static int task_index_of(GYOBJ obj)
 static void check_changed(GYOBJ obj, uint8 checked)
 {
 	int id = task_index_of(obj);
+	int rc = 0;
+	if (id >= 0 && id < state.task_count)
+		rc = BoardTasks_SetDoneAsync(id, checked ? 1 : 0);
+	update_task_count();
 	if (id >= 0 && id < state.task_count)
 	{
-		if (BoardTasks_SetDoneAsync(id, checked ? 1 : 0) < 0)
-			PhoneUI_text_set(state.task_summary, "保存失败 · 卡不可写");
+		if (rc < 0)
+			PhoneUI_text_set(state.task_summary, rc == -6 ? "保存失败 · 队列已满" : "保存失败 · 卡不可写");
+		else
+		{
+			state.save_job = BoardStore_LastJob();
+			if (BoardStore_JobState(state.save_job) > 0) { state.save_job = 0u; PhoneUI_text_set(state.task_summary, "已保存到本机"); }
+			else PhoneUI_text_set(state.task_summary, "正在保存到本机…");
+		}
 	}
-	update_task_count();
 }
 
 static GYOBJ checkbox(GYOBJ parent, const char* value)
@@ -128,9 +138,10 @@ static void on_add_task(GYOBJ btn)
 	int idx = BoardTasks_AddAsync(text);
 	if (idx < 0 || idx >= TASK_MAX)
 	{
-		PhoneUI_text_set(state.task_summary, "添加失败 · 卡不可写");
+		PhoneUI_text_set(state.task_summary, idx == -6 ? "添加失败 · 存储队列已满" : "添加失败 · 卡不可写");
 		return;
 	}
+	state.save_job = BoardStore_LastJob();
 	task_set_text(idx, text);
 	YMGUI_Checkbox_SetChecked(state.task_boxes[idx], 0);
 	YMGUI_TextInput_SetText(state.task_input, "");
@@ -142,6 +153,8 @@ static void on_add_task(GYOBJ btn)
 	PhoneUI_move(row, 18, final_y, 220);
 	state.task_count = idx + 1;
 	update_task_count();
+	if (BoardStore_JobState(state.save_job) > 0) { state.save_job = 0u; PhoneUI_text_set(state.task_summary, "已保存到本机"); }
+	else PhoneUI_text_set(state.task_summary, "正在保存到本机…");
 }
 
 static void app_create(GYOBJ view)
@@ -186,6 +199,16 @@ static void app_create(GYOBJ view)
 	update_task_count();
 }
 
+static void app_tick(uint32 elapsed)
+{
+	(void)elapsed;
+	if (state.save_job == 0u) return;
+	int st = BoardStore_JobState(state.save_job);
+	if (st == 0) return;
+	PhoneUI_text_set(state.task_summary, st > 0 ? "已保存到本机" : "保存失败 · 卡不可写");
+	state.save_job = 0u;
+}
+
 static void app_destroy(void)
 {
 	memset(&state, 0, sizeof(state));
@@ -209,4 +232,4 @@ static intptr_t app_inspect(const char* name, int index)
 }
 
 const PhoneApp PhoneApp_tasks = {
-	.key = "tasks", .title = "待办", .color = RGB(53, 172, 146), .icon = ICON_TASK, .create = app_create, .inspect = app_inspect, .destroy = app_destroy};
+	.key = "tasks", .title = "待办", .color = RGB(53, 172, 146), .icon = ICON_TASK, .create = app_create, .inspect = app_inspect, .tick = app_tick, .destroy = app_destroy};

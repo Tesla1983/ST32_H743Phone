@@ -55,6 +55,7 @@ static FIL s_mfil;              /* 写文件夹具专用（与导入用的 s_fil
 /* ---- 诊断量定义 ---- */
 volatile uint32_t g_img_busy   = 0;
 volatile uint32_t g_img_test   = 0;
+volatile uint32_t g_img_inj_clear_mmap = 0;  /* 诊断注入：清库收尾映射恢复失败 */
 volatile uint32_t g_img_rc     = 0xFFFFFFFFu;
 volatile uint32_t g_img_step   = 0;
 volatile uint32_t g_img_slot   = 0xFFFFFFFFu;
@@ -410,11 +411,20 @@ int img_store_free_bytes(void)
  *   否则返回后 UI 下一帧读 XIP（字模/IME 词典）会 BusFault。 */
 int img_store_clear(void)
 {
-    int q;
+    int q, mr;
     if (g_img_busy != 0u || g_img_test != 0u) { return 1; }
     q = img_idx_wipe();
     g_img_qspi_rc = (q < 0) ? (uint32_t)(-q) : (uint32_t)q;
-    (void)qspi_enter_mmap();
+    mr = qspi_enter_mmap();
+    if ((g_img_inj_clear_mmap != 0u) || (mr != QSPI_OK))
+    {
+        /* R9-03：索引已擦但映射未恢复——绝不能返回清库成功（后续 UI 会读 XIP）。
+         * 统一走故障锁存，主循环立刻停止 XIP 相关服务并等待受控复位。 */
+        g_img_inj_clear_mmap = 0u;
+        g_img_qspi_rc = (mr != QSPI_OK) ? (uint32_t)(-mr) : (uint32_t)QSPI_ERR_COMM;
+        qspi_fault_set(0x12u);
+        return 3;
+    }
     if (q == QSPI_OK)
     {
         g_img_used  = 0u;
@@ -1991,13 +2001,21 @@ static uint32_t write_chunk(int create)
 
 static void run_clear(void)
 {
-    int q = img_idx_wipe();
+    int q, mr;
 
+    q = img_idx_wipe();
+    /* 整扇擦除后恢复映射：失败不得当成功，统一走 QSPI 故障锁存。 */
+    mr = qspi_enter_mmap();
+    if ((g_img_inj_clear_mmap != 0u) || (mr != QSPI_OK))
+    {
+        g_img_inj_clear_mmap = 0u;
+        g_img_qspi_rc = (mr != QSPI_OK) ? (uint32_t)(-mr) : (uint32_t)QSPI_ERR_COMM;
+        g_img_rc      = RC_QSPI;
+        qspi_fault_set(0x12u);
+        return;
+    }
     g_img_qspi_rc = (q < 0) ? (uint32_t)(-q) : (uint32_t)q;
     g_img_rc      = (q == QSPI_OK) ? 0u : RC_QSPI;
-    /* 整扇写 0 后恢复映射：分段写内部退出映射且不自动重进，
-     * 否则后续 XIP 读索引/相册会落在未映射态。 */
-    (void)qspi_enter_mmap();
     if (q == QSPI_OK)
     {
         g_img_used  = 0u;

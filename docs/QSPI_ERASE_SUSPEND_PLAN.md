@@ -252,3 +252,22 @@ Flash 保持 `SR2.SUS=1`，下次启动普通擦除命令会被芯片忽略并�
 - `--inject-final-mmap` PASS：rc=38、latch=1、Flash 最终 SUS/BUSY 均为 0，
   锁存后 `g_mark_refr` 在 0.4 s 内不增长（2200→2200），证明渲染已停止。
 - `--inject-timeout` 复测 PASS：rc=39、latch=1、最终状态未知。
+
+### 9.6 QSPI 统一故障接口（R9-03）
+
+- 新增 `qspi_fault_set(reason)`：首次锁存记录 `g_qspi_fault_reason` 并尽量退出映射；
+  `qspi_enter_mmap()` / `qspi_exit_mmap()` 超时、锁存态下所有间接访问
+  (`qspi_ensure_indirect`) 均自动失败关闭，不再依赖各调用方自觉检查返回值。
+- 缺口修复：
+  - `img_store_clear()` 与测试清库 `run_clear()` 检查 `qspi_enter_mmap()` 结果；
+    失败时 `g_img_rc=RC_QSPI(10)`、`g_img_qspi_rc` 非零并锁存，清库不再伪报成功。
+  - 启动路径 `qspi_port_verify()` 非 OK 或 `font_provision_ensure()` 非 0 时锁存
+    （原因 0x10/0x11），跳过后续依赖 XIP 的启动流程，保留 15 s SWD 诊断窗口后复位。
+- 原因码：0x10 启动校验 / 0x11 字库 / 0x12 清库 / 0x18 探测退出映射 / 0x20 mmap 进 /
+  0x21 mmap 退 / 0x26 探测 rc38 / 0x27 rc39；首次原因保留。
+- 验收 `tools/r9_qspi_isolation_check.py` PASS：
+  - `--inject-final-mmap`：rc=38、latch=1、reason=0x26、最终 SUS/BUSY=0、
+    `g_mark_refr` 停止增长（873→873），16 s 复位后启动校验恢复 OK；
+  - `g_img_inj_clear_mmap=1` 清库注入：latch=1、reason=0x12、`g_img_rc=10`、
+    `g_img_qspi_rc!=0`、渲染停止（1592→1592），复位后恢复；
+  - 正常探测、挂起后 mmap 失败（rc16）、退出映射失败（rc18）回归均 PASS。

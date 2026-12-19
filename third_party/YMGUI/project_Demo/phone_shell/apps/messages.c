@@ -25,6 +25,8 @@ typedef struct
 {
 	GYOBJ message_to, message_view, message_editor, message_status, message_send_btn;
 	char* chat_mem;     /* 2048 B：前 1024 原始行，后 1024 拼好的显示文本 */
+	uint32_t save_job;  /* R9-04：待确认落盘的异步事务编号（0=无） */
+	int      saved_cnt; /* 提交时该会话条数（保存成功后显示） */
 } AppState;
 static AppState state;
 
@@ -96,6 +98,7 @@ static int chat_show_peer(const char* peer)
 
 static void app_show(const char* argument)
 {
+	state.save_job = 0u;
 	if (argument != NULL && argument[0] != 0 && state.message_to != 0)
 		YMGUI_TextInput_SetText(state.message_to, argument);
 	if (state.message_view != 0)
@@ -120,8 +123,9 @@ static void message_send(GYOBJ obj)
 	int rc = BoardChat_AppendAsync(peer, text);
 	if (rc < 0)
 	{
-		char st[48];
-		snprintf(st, sizeof(st), "保存失败 rc=%d · 卡不可写", rc);
+		char st[64];
+		if (rc == -6) snprintf(st, sizeof(st), "保存失败 · 存储队列已满（rc=%d）", rc);
+		else          snprintf(st, sizeof(st), "保存失败 rc=%d · 卡不可写", rc);
 		PhoneUI_text_set(state.message_status, st);
 		return;
 	}
@@ -130,9 +134,40 @@ static void message_send(GYOBJ obj)
 		int cnt = chat_show_peer(peer);
 		char st[64];
 		if (cnt < 0) cnt = 0;
-		snprintf(st, sizeof(st), "已保存到本机会话（%d 条） · 不联网发送", cnt);
+		state.save_job = BoardStore_LastJob();
+		state.saved_cnt = cnt;
+		if (BoardStore_JobState(state.save_job) > 0)
+		{
+			/* 已落盘（如宿主同步桩）：直接显示已保存 */
+			snprintf(st, sizeof(st), "已保存到本机会话（%d 条） · 不联网发送", cnt);
+			state.save_job = 0u;
+		}
+		else
+		{
+			/* R9-04：入队只代表“保存中”，落盘校验通过后由 app_tick 改为“已保存” */
+			snprintf(st, sizeof(st), "正在保存到本机…（%d 条）", cnt);
+		}
 		PhoneUI_text_set(state.message_status, st);
 	}
+}
+
+static void app_tick(uint32 elapsed)
+{
+	(void)elapsed;
+	if (state.save_job == 0u) return;
+	int st = BoardStore_JobState(state.save_job);
+	if (st == 0) return;
+	if (st > 0)
+	{
+		char text[64];
+		snprintf(text, sizeof(text), "已保存到本机会话（%d 条） · 不联网发送", state.saved_cnt);
+		PhoneUI_text_set(state.message_status, text);
+	}
+	else
+	{
+		PhoneUI_text_set(state.message_status, "保存失败 · 请检查存储卡后重试");
+	}
+	state.save_job = 0u;
 }
 
 static void app_create(GYOBJ view)
@@ -193,4 +228,4 @@ static intptr_t app_inspect(const char* name, int index)
 }
 
 const PhoneApp PhoneApp_messages = {
-	.key = "messages", .title = "聊天", .color = RGB(57, 153, 221), .icon = ICON_MESSAGES, .create = app_create, .inspect = app_inspect, .show = app_show, .destroy = app_destroy};
+	.key = "messages", .title = "聊天", .color = RGB(57, 153, 221), .icon = ICON_MESSAGES, .create = app_create, .inspect = app_inspect, .show = app_show, .tick = app_tick, .destroy = app_destroy};

@@ -151,3 +151,45 @@ Storage Service 只改用户数据写路径；图库/BT/音频并发结论沿用
 | 尺寸 / 哈希 / 宿主 13/13 / 语言键 / 镜像 | PASS：FLASH 82.31%、heap0 37,288 B；板上 1,726,104 B 全量一致 |
 
 说明：`g_bt_crc_bad` 仍有 +4~+5（重传兜住，WARN）；其余项无失败。
+
+## 9. R9 跨路径一致性 / QSPI 故障闭环回归（bin `40860186…` / 1,730,968 B）
+
+| 用例 | 结果 |
+|---|---|
+| `r9_storage_consistency_check.py` | PASS：队列满聊天 -6；联系人连续三次修改首笔失败→读队列快照(基线+1, R9快照3/13911110003)→后续完成→冷复位保持→清理回基线；待办连续两次首笔失败→快照(基线+1, R9待办 done=1)→落盘→冷复位；before 0..11 / after 0..10 共 23 注入全部回滚正确、job=-4、队列不堵 |
+| `r9_qspi_isolation_check.py` | PASS：启动 verify=0；`--inject-final-mmap` rc=38 latch=1 reason=0x26、渲染 873→873 停止、复位恢复；清库映射注入 latch=1 reason=0x12、`g_img_rc=10`、`g_img_qspi_rc!=0`、渲染 1592→1592 停止、复位恢复 |
+| `qspi_suspend_probe.py` | PASS：正常探测（rc=0, erase_ff=1, xip_bad=0, resume 43ms）；挂起后异常出口（rc=16 保留原错、BUSY/SUS 收敛）；退出映射失败（rc=18） |
+| `storage_service_stress_check.py --count 500` | PASS：500 事务 / 120.2s / 零失败（4.16/s）；P50 1~2ms、P95 16~20ms、P99 40~50ms、max 63.9ms；>16ms 6.98%、>50ms 0.37%、>120ms 0；长尾主因 stage3 f_sync（295/500 >16ms）、删BAK(72)、改名(25)；队列最深 4、最老等待 973ms；压力后/冷复位数据一致并清理回基线 |
+| `storage_service_edge_check.py` / `storage_service_check.py` | PASS：R8 队列满回滚、stage5 失败后 done+2、连续 3 条消息冷复位；三事务回调 2.825ms、单阶段 max 12.17ms、零失败、冷复位保持 |
+| `user_data_check.py` | PASS：正常读写 + stage1/2/3 + BAK 回滚 + 坏文件/IO 错误封锁，收尾 fault=0 |
+| `bak_ioerr_check.py` | PASS：IOERR 期间不恢复/删除，撤销后 TMP 正常提升、恢复计数增加 |
+| `img_slice_check.py` / `jpeg_check.py` | PASS：BMP 内容一致/主循环渲染推进/去重 rc=17；JPEG 240×180 误差 3.51、284×230 3.61、640×480 正确拒收 rc=7 |
+| 宿主自检 / 语言键 / 尺寸 / 哈希 / 镜像 | 见最终交付记录（13/13、无缺键、FLASH 82.54%、heap0 37,200 B、全量镜像一致） |
+
+## 9. R9 跨路径一致性 / QSPI 故障闭环回归（bin `40860186…` / 1,730,968 B）
+
+| 用例 | 结果 |
+|---|---|
+| `r9_storage_consistency_check.py` | PASS：队列满聊天 -6；联系人连续三次修改首笔失败→读队列快照(基线+1, R9快照3/13911110003)→后续完成→冷复位保持→清理回基线；待办连续两次首笔失败→快照(基线+1, R9待办 done=1)→落盘→冷复位；before 0..11 / after 0..10 共 23 注入全部回滚正确、job=-4、队列不堵 |
+| `r9_qspi_isolation_check.py` | PASS：启动 verify=0；`--inject-final-mmap` rc=38 latch=1 reason=0x26、渲染 873→873 停止、复位恢复；清库映射注入 latch=1 reason=0x12、`g_img_rc=10`、`g_img_qspi_rc!=0`、渲染 1592→1592 停止、复位恢复 |
+| `qspi_suspend_probe.py` | PASS：正常探测（rc=0, erase_ff=1, xip_bad=0, resume 43ms）；挂起后异常出口（rc=16 保留原错、BUSY/SUS 收敛）；退出映射失败（rc=18） |
+| `storage_service_stress_check.py --count 500` | PASS：500 事务 / 120.2s / 零失败（4.16/s）；P50 1~2ms、P95 16~20ms、P99 40~50ms、max 63.9ms；>16ms 6.98%、>50ms 0.37%、>120ms 0；长尾主因 stage3 f_sync（295/500 >16ms）、删BAK(72)、改名(25)；队列最深 4、最老等待 973ms；压力后/冷复位数据一致并清理回基线 |
+| `storage_service_edge_check.py` / `storage_service_check.py` | PASS：R8 队列满回滚、stage5 失败后 done+2、连续 3 条消息冷复位；三事务回调 2.825ms、单阶段 max 12.17ms、零失败、冷复位保持 |
+| `user_data_check.py` | PASS：正常读写 + stage1/2/3 + BAK 回滚 + 坏文件/IO 错误封锁，收尾 fault=0 |
+| `bak_ioerr_check.py` | PASS：IOERR 期间不恢复/删除，撤销后 TMP 正常提升、恢复计数增加 |
+| `img_slice_check.py` / `jpeg_check.py` | PASS：BMP 内容一致/主循环渲染推进/去重 rc=17；JPEG 240×180 误差 3.51、284×230 3.61、640×480 正确拒收 rc=7 |
+| 宿主自检 / 语言键 / 尺寸 / 哈希 / 镜像 | 见最终交付记录（13/13、无缺键、FLASH 82.54%、heap0 37,200 B、全量镜像一致） |
+
+## 9. R9 跨路径一致性 / QSPI 故障闭环回归（bin `40860186…` / 1,730,968 B）
+
+| 用例 | 结果 |
+|---|---|
+| `r9_storage_consistency_check.py` | PASS：队列满聊天 -6；联系人连续三次修改首笔失败→读队列快照(基线+1, R9快照3/13911110003)→后续完成→冷复位保持→清理回基线；待办连续两次首笔失败→快照(基线+1, R9待办 done=1)→落盘→冷复位；before 0..11 / after 0..10 共 23 注入全部回滚正确、job=-4、队列不堵 |
+| `r9_qspi_isolation_check.py` | PASS：启动 verify=0；`--inject-final-mmap` rc=38 latch=1 reason=0x26、渲染 873→873 停止、复位恢复；清库映射注入 latch=1 reason=0x12、`g_img_rc=10`、`g_img_qspi_rc!=0`、渲染 1592→1592 停止、复位恢复 |
+| `qspi_suspend_probe.py` | PASS：正常探测（rc=0, erase_ff=1, xip_bad=0, resume 43ms）；挂起后异常出口（rc=16 保留原错、BUSY/SUS 收敛）；退出映射失败（rc=18） |
+| `storage_service_stress_check.py --count 500` | PASS：500 事务 / 120.2s / 零失败（4.16/s）；P50 1~2ms、P95 16~20ms、P99 40~50ms、max 63.9ms；>16ms 6.98%、>50ms 0.37%、>120ms 0；长尾主因 stage3 f_sync（295/500 >16ms）、删BAK(72)、改名(25)；队列最深 4、最老等待 973ms；压力后/冷复位数据一致并清理回基线 |
+| `storage_service_edge_check.py` / `storage_service_check.py` | PASS：R8 队列满回滚、stage5 失败后 done+2、连续 3 条消息冷复位；三事务回调 2.825ms、单阶段 max 12.17ms、零失败、冷复位保持 |
+| `user_data_check.py` | PASS：正常读写 + stage1/2/3 + BAK 回滚 + 坏文件/IO 错误封锁，收尾 fault=0 |
+| `bak_ioerr_check.py` | PASS：IOERR 期间不恢复/删除，撤销后 TMP 正常提升、恢复计数增加 |
+| `img_slice_check.py` / `jpeg_check.py` | PASS：BMP 内容一致/主循环渲染推进/去重 rc=17；JPEG 240×180 误差 3.51、284×230 3.61、640×480 正确拒收 rc=7 |
+| 宿主自检 / 语言键 / 尺寸 / 哈希 / 镜像 | 见最终交付记录（13/13、无缺键、FLASH 82.54%、heap0 37,200 B、全量镜像一致） |

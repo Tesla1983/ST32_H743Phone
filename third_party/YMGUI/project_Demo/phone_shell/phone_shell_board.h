@@ -184,6 +184,10 @@ int  BoardContacts_DeleteAsync(int i);
 int  BoardTasks_SetDoneAsync(int i, int done);
 int  BoardTasks_AddAsync(const char* text);
 int  BoardChat_AppendAsync(const char* peer, const char* text);
+/* R9-04：异步事务状态查询。LastJob=最近提交编号；JobState: 0=排队/写入中，
+ * 1=已落盘校验通过，<0=失败（-4 事务失败 / -2 未知）。 */
+uint32_t BoardStore_LastJob(void);
+int      BoardStore_JobState(uint32_t job_id);
 
 /* ---- 蓝牙收文件（P5，2026-10-10）----
  * 链路：手机 --(经典蓝牙 SPP)--> ESP32 --(SPI 从机)--> STM32 --(FatFs)--> TF 卡

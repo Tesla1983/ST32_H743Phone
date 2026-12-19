@@ -797,4 +797,16 @@ int BoardTasks_AddAsync(const char* text)
 { return BoardTasks_Add(text); }
 int BoardChat_AppendAsync(const char* peer, const char* text)
 { return BoardChat_Append(peer, text); }
+
+/* 宿主桩同步完成：提交即视为落盘成功。 */
+static uint32_t s_host_job = 0u;
+uint32_t BoardStore_LastJob(void)
+{
+    s_host_job++;
+    return s_host_job;
+}
+int BoardStore_JobState(uint32_t job_id)
+{
+    return (job_id != 0u) ? 1 : -2;
+}
 int user_store_job_pending(void) { return 0; }

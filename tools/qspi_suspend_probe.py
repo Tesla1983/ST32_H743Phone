@@ -40,7 +40,7 @@ KEYS = [
     "g_qspi_sus_addr", "g_qspi_erase_cnt", "g_qspi_wr_ms_erase_max", "g_tick_ms_max",
     "g_qspi_sus_resume_seen", "g_qspi_sus_final_sus", "g_qspi_sus_pattern_ok",
     "g_qspi_sus_final_busy", "g_qspi_sus_defer_cnt",
-    "g_qspi_fault_latch", "g_qspi_ab_windows", "g_qspi_ab_total_ms",
+    "g_qspi_fault_latch", "g_qspi_fault_reason", "g_qspi_ab_windows", "g_qspi_ab_total_ms",
     "g_qspi_ab_max_win_us", "g_qspi_ab_xip_bad",
     "g_fault", "g_loop_count", "g_qspi_mm_ok",
 ]
@@ -107,10 +107,14 @@ def one_mask(idx, base, mask, expect_rc, expect_latch):
     time.sleep(0.2)
     rc = bench.rd("g_qspi_sus_rc")[0]
     latch = bench.rd("g_qspi_fault_latch")[0]
+    reason = bench.rd("g_qspi_fault_reason")[0]
     fsus = bench.rd("g_qspi_sus_final_sus")[0]
     fbusy = bench.rd("g_qspi_sus_final_busy")[0]
-    print("[结果] rc=%d latch=%d final_sus=%d final_busy=%d" % (rc, latch, fsus, fbusy))
+    print("[结果] rc=%d latch=%d reason=0x%x final_sus=%d final_busy=%d"
+          % (rc, latch, reason, fsus, fbusy))
     ok = (rc == expect_rc and latch == expect_latch)
+    if ok and latch != 0:
+        ok = (reason != 0)
     if ok and latch == 0:
         ok = (fsus == 0 and fbusy == 0)
     if ok and latch != 0:

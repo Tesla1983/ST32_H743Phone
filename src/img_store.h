@@ -74,6 +74,7 @@
 
 extern volatile uint32_t g_img_busy;        /* 1 = 分片导入/同步操作进行中（写路径忙；只读索引可照常） */
 extern volatile uint32_t g_img_test;        /* 1=导入 BMP  2=XIP 冲突探针  3=清空图库 */
+extern volatile uint32_t g_img_inj_clear_mmap; /* R9-03 注入：清库最后 enter_mmap 模拟失败（验证失败关闭） */
 extern volatile uint32_t g_img_rc;          /* 0=成功；非 0 见下面的 RC_* */
 extern volatile uint32_t g_img_slices;        /* 累计分片推进次数 */
 extern volatile uint32_t g_img_slice_ms_max;  /* 单次 img_store_poll 最长耗时（ms，SWD 写 0 清零）*/

@@ -761,8 +761,24 @@ int main(void)
      *      走 bitmap = 0x9000_0000 + glyph_read = NULL（计划书 §6.5 方案一）。 */
     if (qspi_port_init() == QSPI_OK)
     {
-        (void)qspi_port_verify();
-        (void)font_provision_ensure();
+        /* R9-03：启动校验与字库灌入不再忽略失败返回。任何一步失败（尤其是
+         * enter/exit mmap 失败已被 QSPI 层自动锁存）都走统一失败关闭：
+         * 跳过后续所有依赖 XIP 的启动路径，保留 SWD 诊断窗口后受控复位。 */
+        if (qspi_port_verify() != QSPI_OK)
+        {
+            qspi_fault_set(0x10u);
+        }
+        else if (font_provision_ensure() != 0)
+        {
+            qspi_fault_set(0x11u);
+        }
+        if (g_qspi_fault_latch != 0u)
+        {
+            uint32_t t0 = HAL_GetTick();
+            while ((HAL_GetTick() - t0) < 15000u) { delay_ms(1u); }
+            NVIC_SystemReset();
+            while (1) { }
+        }
     }
 
     /* ★ 读持久化的 UI 设置（2026-10-04）★
